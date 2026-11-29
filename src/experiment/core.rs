@@ -306,18 +306,23 @@ fn cached_trial_block0_cv(master: &[u8; 32], slot: usize) -> [u32; 8] {
     })
 }
 
-/// Pre-unpacked first 64-byte block of each of the 8 trial prefixes, indexed by
-/// `(common as usize) * 4 + stream_index`.
-const TRIAL_PREFIX_BLOCK0_WORDS: [[u32; 16]; 8] = [
-    words_from_le_bytes_64(&INDEP_TRIAL_NOISE_PREFIX),
-    words_from_le_bytes_64(&INDEP_LAYOUT_NOISE_PREFIX),
-    words_from_le_bytes_64(&INDEP_EXECUTION_NOISE_PREFIX),
-    words_from_le_bytes_64(&INDEP_HOLDOUT_PREFIX),
-    words_from_le_bytes_64(&COMMON_TRIAL_NOISE_PREFIX),
-    words_from_le_bytes_64(&COMMON_LAYOUT_NOISE_PREFIX),
-    words_from_le_bytes_64(&COMMON_EXECUTION_NOISE_PREFIX),
-    words_from_le_bytes_64(&COMMON_HOLDOUT_PREFIX),
-];
+/// Pre-unpacked first 64-byte block of each of the 8 trial prefixes, indexed
+/// like [`TRIAL_PREFIXES`].
+const TRIAL_PREFIX_BLOCK0_WORDS: [[u32; 16]; 8] = {
+    let mut words = [[0; 16]; 8];
+    let mut slot = 0;
+    while slot < words.len() {
+        words[slot] = words_from_le_bytes_64(TRIAL_PREFIXES[slot]);
+        slot += 1;
+    }
+    words
+};
+
+/// Length of the prefix [`build_derivation_prefix`] builds from `namespace`
+/// and `suffix`.
+const fn derivation_prefix_len(namespace: &[u8], suffix: &[u8]) -> usize {
+    ROOT_NAMESPACE.len() + 8 + namespace.len() + suffix.len()
+}
 
 /// Builds a frozen V1 domain-separator prefix:
 /// `ROOT_NAMESPACE || (namespace.len() as u64).to_le_bytes() || namespace || suffix`.
@@ -353,62 +358,37 @@ const fn build_derivation_prefix<const N: usize>(namespace: &[u8], suffix: &[u8]
     out
 }
 
+/// Pre-encoded V1 derivation prefix for `namespace || suffix`.
+macro_rules! derivation_prefix {
+    ($namespace:expr, $suffix:expr) => {
+        build_derivation_prefix::<{ derivation_prefix_len($namespace, $suffix) }>(
+            $namespace, $suffix,
+        )
+    };
+}
+
 /// Pre-encoded V1 derivation prefix for [`SeedDeriver::proposal_seed`] and
 /// [`SeedDeriver::proposal_dimension_seed`].
-const PROPOSAL_PREFIX: [u8; ROOT_NAMESPACE.len() + 8 + PROPOSAL_NAMESPACE.len()] =
-    build_derivation_prefix(PROPOSAL_NAMESPACE, &[]);
+const PROPOSAL_PREFIX: [u8; derivation_prefix_len(PROPOSAL_NAMESPACE, &[])] =
+    derivation_prefix!(PROPOSAL_NAMESPACE, &[]);
 /// Pre-encoded V1 derivation prefix for [`SeedDeriver::acceptance_seed`].
-const ACCEPTANCE_PREFIX: [u8; ROOT_NAMESPACE.len() + 8 + ACCEPTANCE_NAMESPACE.len()] =
-    build_derivation_prefix(ACCEPTANCE_NAMESPACE, &[]);
+const ACCEPTANCE_PREFIX: [u8; derivation_prefix_len(ACCEPTANCE_NAMESPACE, &[])] =
+    derivation_prefix!(ACCEPTANCE_NAMESPACE, &[]);
 /// Pre-encoded V1 derivation prefix for [`SeedDeriver::agent_streams`].
-const AGENT_PREFIX: [u8; ROOT_NAMESPACE.len() + 8 + AGENT_NAMESPACE.len()] =
-    build_derivation_prefix(AGENT_NAMESPACE, &[]);
-/// Pre-encoded V1 prefix for independent `TrialNoise` streams.
-const INDEP_TRIAL_NOISE_PREFIX: [u8; ROOT_NAMESPACE.len()
-    + 8
-    + INDEPENDENT_NAMESPACE.len()
-    + TRIAL_NOISE_NAMESPACE.len()] =
-    build_derivation_prefix(INDEPENDENT_NAMESPACE, TRIAL_NOISE_NAMESPACE);
-/// Pre-encoded V1 prefix for independent `LayoutNoise` streams.
-const INDEP_LAYOUT_NOISE_PREFIX: [u8; ROOT_NAMESPACE.len()
-    + 8
-    + INDEPENDENT_NAMESPACE.len()
-    + LAYOUT_NOISE_NAMESPACE.len()] =
-    build_derivation_prefix(INDEPENDENT_NAMESPACE, LAYOUT_NOISE_NAMESPACE);
-/// Pre-encoded V1 prefix for independent `ExecutionNoise` streams.
-const INDEP_EXECUTION_NOISE_PREFIX: [u8; ROOT_NAMESPACE.len()
-    + 8
-    + INDEPENDENT_NAMESPACE.len()
-    + EXECUTION_NOISE_NAMESPACE.len()] =
-    build_derivation_prefix(INDEPENDENT_NAMESPACE, EXECUTION_NOISE_NAMESPACE);
-/// Pre-encoded V1 prefix for independent `ValidationHoldout` streams.
-const INDEP_HOLDOUT_PREFIX: [u8; ROOT_NAMESPACE.len()
-    + 8
-    + INDEPENDENT_NAMESPACE.len()
-    + HOLDOUT_NAMESPACE.len()] = build_derivation_prefix(INDEPENDENT_NAMESPACE, HOLDOUT_NAMESPACE);
-/// Pre-encoded V1 prefix for common `TrialNoise` streams.
-const COMMON_TRIAL_NOISE_PREFIX: [u8; ROOT_NAMESPACE.len()
-    + 8
-    + COMMON_NAMESPACE.len()
-    + TRIAL_NOISE_NAMESPACE.len()] =
-    build_derivation_prefix(COMMON_NAMESPACE, TRIAL_NOISE_NAMESPACE);
-/// Pre-encoded V1 prefix for common `LayoutNoise` streams.
-const COMMON_LAYOUT_NOISE_PREFIX: [u8; ROOT_NAMESPACE.len()
-    + 8
-    + COMMON_NAMESPACE.len()
-    + LAYOUT_NOISE_NAMESPACE.len()] =
-    build_derivation_prefix(COMMON_NAMESPACE, LAYOUT_NOISE_NAMESPACE);
-/// Pre-encoded V1 prefix for common `ExecutionNoise` streams.
-const COMMON_EXECUTION_NOISE_PREFIX: [u8; ROOT_NAMESPACE.len()
-    + 8
-    + COMMON_NAMESPACE.len()
-    + EXECUTION_NOISE_NAMESPACE.len()] =
-    build_derivation_prefix(COMMON_NAMESPACE, EXECUTION_NOISE_NAMESPACE);
-/// Pre-encoded V1 prefix for common `ValidationHoldout` streams.
-const COMMON_HOLDOUT_PREFIX: [u8; ROOT_NAMESPACE.len()
-    + 8
-    + COMMON_NAMESPACE.len()
-    + HOLDOUT_NAMESPACE.len()] = build_derivation_prefix(COMMON_NAMESPACE, HOLDOUT_NAMESPACE);
+const AGENT_PREFIX: [u8; derivation_prefix_len(AGENT_NAMESPACE, &[])] =
+    derivation_prefix!(AGENT_NAMESPACE, &[]);
+/// Pre-encoded V1 prefixes for each `(scope, TrialStream)` pair, indexed by
+/// [`TrialStream::cache_slot`].
+const TRIAL_PREFIXES: [&[u8]; 8] = [
+    &derivation_prefix!(INDEPENDENT_NAMESPACE, TRIAL_NOISE_NAMESPACE),
+    &derivation_prefix!(INDEPENDENT_NAMESPACE, LAYOUT_NOISE_NAMESPACE),
+    &derivation_prefix!(INDEPENDENT_NAMESPACE, EXECUTION_NOISE_NAMESPACE),
+    &derivation_prefix!(INDEPENDENT_NAMESPACE, HOLDOUT_NAMESPACE),
+    &derivation_prefix!(COMMON_NAMESPACE, TRIAL_NOISE_NAMESPACE),
+    &derivation_prefix!(COMMON_NAMESPACE, LAYOUT_NOISE_NAMESPACE),
+    &derivation_prefix!(COMMON_NAMESPACE, EXECUTION_NOISE_NAMESPACE),
+    &derivation_prefix!(COMMON_NAMESPACE, HOLDOUT_NAMESPACE),
+];
 
 /// A stable candidate identity.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -544,26 +524,6 @@ impl TrialStream {
             Self::LayoutNoise => 1,
             Self::ExecutionNoise => 2,
             Self::ValidationHoldout => 3,
-        }
-    }
-
-    /// Returns the pre-encoded V1 derivation prefix for this stream family
-    /// under either the common-random or candidate-independent scope.
-    const fn derivation_prefix(self, common: bool) -> &'static [u8] {
-        if common {
-            match self {
-                Self::TrialNoise => &COMMON_TRIAL_NOISE_PREFIX,
-                Self::LayoutNoise => &COMMON_LAYOUT_NOISE_PREFIX,
-                Self::ExecutionNoise => &COMMON_EXECUTION_NOISE_PREFIX,
-                Self::ValidationHoldout => &COMMON_HOLDOUT_PREFIX,
-            }
-        } else {
-            match self {
-                Self::TrialNoise => &INDEP_TRIAL_NOISE_PREFIX,
-                Self::LayoutNoise => &INDEP_LAYOUT_NOISE_PREFIX,
-                Self::ExecutionNoise => &INDEP_EXECUTION_NOISE_PREFIX,
-                Self::ValidationHoldout => &INDEP_HOLDOUT_PREFIX,
-            }
         }
     }
 }
@@ -961,7 +921,8 @@ impl SeedDeriver {
         tag: &str,
         common: bool,
     ) -> DerivedSeed {
-        let prefix = stream.derivation_prefix(common);
+        let slot = stream.cache_slot(common);
+        let prefix = TRIAL_PREFIXES[slot];
         let scope_id = if common {
             common_random_group
         } else {
@@ -980,7 +941,7 @@ impl SeedDeriver {
                 block[..prefix_tail.len()].copy_from_slice(prefix_tail);
                 block[prefix_tail.len()..tail_head_len].copy_from_slice(&header);
                 block[tail_head_len..rem_len].copy_from_slice(tag.as_bytes());
-                let mut cv = cached_trial_block0_cv(&self.master.0, stream.cache_slot(common));
+                let mut cv = cached_trial_block0_cv(&self.master.0, slot);
                 let block_len = u32::try_from(rem_len).unwrap_or(BLAKE3_BLOCK_LEN_U32);
                 blake3_compress_chunk0_outlined(
                     &mut cv,
