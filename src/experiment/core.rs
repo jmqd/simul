@@ -816,38 +816,32 @@ impl SeedDeriver {
     /// Derives an independent proposal seed for a stable proposal token.
     #[must_use]
     pub fn proposal_seed(self, token: u64) -> DerivedSeed {
-        const INPUT_LEN: usize = PROPOSAL_PREFIX.len() + 8;
-        const INPUT_LEN_U32: u32 = 55;
-        const _: () = assert!(INPUT_LEN == INPUT_LEN_U32 as usize);
-        let mut block = [0_u8; BLAKE3_BLOCK_LEN];
-        block[..PROPOSAL_PREFIX.len()].copy_from_slice(&PROPOSAL_PREFIX);
-        block[PROPOSAL_PREFIX.len()..INPUT_LEN].copy_from_slice(&token.to_le_bytes());
-        let mut cv = le_words(&self.master.0);
-        blake3_compress_chunk0(
-            &mut cv,
-            &le_words(&block),
-            INPUT_LEN_U32,
-            BLAKE3_KEYED_SINGLE_FLAGS,
-        );
-        DerivedSeed(le_bytes_from_words_32(&cv))
+        self.proposal_block_seed([token])
     }
 
     /// Derives an independent proposal seed for one stable vector dimension.
     #[must_use]
     pub fn proposal_dimension_seed(self, token: u64, dimension: u64) -> DerivedSeed {
-        const INPUT_LEN: usize = PROPOSAL_PREFIX.len() + 16;
-        const INPUT_LEN_U32: u32 = 63;
-        const _: () = assert!(INPUT_LEN == INPUT_LEN_U32 as usize);
+        self.proposal_block_seed([token, dimension])
+    }
+
+    /// Hashes `PROPOSAL_PREFIX || fields` (little-endian) as a single keyed
+    /// `BLAKE3` block.
+    #[inline]
+    fn proposal_block_seed<const FIELDS: usize>(self, fields: [u64; FIELDS]) -> DerivedSeed {
+        const { assert!(PROPOSAL_PREFIX.len() + 8 * FIELDS <= BLAKE3_BLOCK_LEN) };
         let mut block = [0_u8; BLAKE3_BLOCK_LEN];
         block[..PROPOSAL_PREFIX.len()].copy_from_slice(&PROPOSAL_PREFIX);
-        block[PROPOSAL_PREFIX.len()..PROPOSAL_PREFIX.len() + 8]
-            .copy_from_slice(&token.to_le_bytes());
-        block[PROPOSAL_PREFIX.len() + 8..INPUT_LEN].copy_from_slice(&dimension.to_le_bytes());
+        let mut len = PROPOSAL_PREFIX.len();
+        for field in fields {
+            block[len..len + 8].copy_from_slice(&field.to_le_bytes());
+            len += 8;
+        }
         let mut cv = le_words(&self.master.0);
         blake3_compress_chunk0(
             &mut cv,
             &le_words(&block),
-            INPUT_LEN_U32,
+            u32::try_from(len).unwrap_or(BLAKE3_BLOCK_LEN_U32),
             BLAKE3_KEYED_SINGLE_FLAGS,
         );
         DerivedSeed(le_bytes_from_words_32(&cv))
