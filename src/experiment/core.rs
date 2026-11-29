@@ -1241,27 +1241,19 @@ pub fn retain_records<O, E>(
     records: impl IntoIterator<Item = TrialRecord<O, E>>,
     policy: RetentionPolicy,
 ) -> Vec<RetainedTrialRecord<O, E>> {
+    let retained = |record: TrialRecord<O, E>| RetainedTrialRecord {
+        key: record.key,
+        replay: record.replay,
+        result: record.result,
+    };
     match policy {
         RetentionPolicy::SummariesOnly => Vec::new(),
         RetentionPolicy::FailuresOnly => records
             .into_iter()
-            .filter_map(|record| match record.result {
-                Ok(_) => None,
-                Err(error) => Some(RetainedTrialRecord {
-                    key: record.key,
-                    replay: record.replay,
-                    result: Err(error),
-                }),
-            })
+            .filter(|record| record.result.is_err())
+            .map(retained)
             .collect(),
-        RetentionPolicy::All => records
-            .into_iter()
-            .map(|record| RetainedTrialRecord {
-                key: record.key,
-                replay: record.replay,
-                result: record.result,
-            })
-            .collect(),
+        RetentionPolicy::All => records.into_iter().map(retained).collect(),
     }
 }
 
@@ -1398,16 +1390,19 @@ fn collect_canonical<C>(
         if ordered.len() == ordered.capacity() {
             ordered.try_reserve(1).map_err(RunError::Allocation)?;
         }
-        if let Some(previous) = ordered.last() {
-            if previous.key >= trial.key {
-                strictly_sorted = false;
-            }
+        if ordered
+            .last()
+            .is_some_and(|previous| previous.key >= trial.key)
+        {
+            strictly_sorted = false;
         }
         ordered.push(trial);
     }
     if !strictly_sorted {
         ordered.sort_unstable_by_key(TrialSpec::key);
-        ensure_unique(&ordered)?;
+        if let Some(pair) = ordered.windows(2).find(|pair| pair[0].key == pair[1].key) {
+            return Err(RunError::DuplicateTrial(pair[0].key));
+        }
     }
     Ok(ordered)
 }
@@ -1429,16 +1424,6 @@ fn catch_callback<T>(callback: impl FnOnce() -> T) -> Result<T, ()> {
     {
         Ok(callback())
     }
-}
-
-/// Rejects adjacent duplicate trial identities in a canonically ordered batch.
-fn ensure_unique<C>(ordered: &[TrialSpec<C>]) -> Result<(), RunError> {
-    for pair in ordered.windows(2) {
-        if pair[0].key == pair[1].key {
-            return Err(RunError::DuplicateTrial(pair[0].key));
-        }
-    }
-    Ok(())
 }
 
 /// Configuration for the optional bounded Rayon executor.
