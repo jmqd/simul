@@ -2100,26 +2100,22 @@ impl<M> Simulation<M> {
         tick: DiscreteTime,
     ) -> Option<String> {
         self.unknown_destination_count += 1;
-        match self.unknown_destination_policy {
-            UnknownDestinationPolicy::Drop => None,
-            UnknownDestinationPolicy::Halt => {
-                let reason = format!(
-                    "unknown destination sent by '{}' at tick {tick}",
-                    self.agents[sender_handle].name
-                );
-                if self.trace_active() {
-                    let kind = TraceEventKind::HaltInterrupt {
-                        reason: reason.clone(),
-                    };
-                    self.record_trace(AgentId::from_handle(sender_handle), kind);
-                }
-                Some(reason)
-            }
-            UnknownDestinationPolicy::Panic => panic!(
-                "unknown destination sent by '{}' at tick {tick}",
-                self.agents[sender_handle].name
-            ),
+        let policy = self.unknown_destination_policy;
+        if policy == UnknownDestinationPolicy::Drop {
+            return None;
         }
+        let reason = format!(
+            "unknown destination sent by '{}' at tick {tick}",
+            self.agents[sender_handle].name
+        );
+        assert!(policy != UnknownDestinationPolicy::Panic, "{reason}");
+        if self.trace_active() {
+            let kind = TraceEventKind::HaltInterrupt {
+                reason: reason.clone(),
+            };
+            self.record_trace(AgentId::from_handle(sender_handle), kind);
+        }
+        Some(reason)
     }
 
     /// Removes timers due at or before `next_time` that were cancelled during
