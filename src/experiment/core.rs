@@ -2021,9 +2021,8 @@ impl BernoulliReducer {
             return Err(ReduceError::InvalidWilsonZ(wilson_z));
         }
         Ok(Self {
-            attempts: 0,
-            successes: 0,
             wilson_z,
+            ..Self::default()
         })
     }
 
