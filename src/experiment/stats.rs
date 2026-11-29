@@ -1243,17 +1243,14 @@ where
             return Err(PairedCompareError::UnmatchedReplication(ra.min(rb)));
         }
     }
-    if left.len() > right.len() {
-        return Err(PairedCompareError::UnmatchedReplication(
-            left[right.len()].borrow().key.replication(),
-        ));
-    }
-    if right.len() > left.len() {
-        return Err(PairedCompareError::UnmatchedReplication(
-            right[left.len()].borrow().key.replication(),
-        ));
-    }
-    Ok(())
+    let extra = match left.len().cmp(&right.len()) {
+        Ordering::Greater => left[right.len()].borrow(),
+        Ordering::Less => right[left.len()].borrow(),
+        Ordering::Equal => return Ok(()),
+    };
+    Err(PairedCompareError::UnmatchedReplication(
+        extra.key.replication(),
+    ))
 }
 
 /// Tracks whether one candidate's records within a mixed slice form a
