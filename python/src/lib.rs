@@ -1171,6 +1171,15 @@ fn validate_py_sequence(obj: &Bound<'_, PyAny>) -> PyResult<()> {
     Ok(())
 }
 
+/// Capacity hint for streaming `seq`: its length, or 0 for `str` and unsized objects.
+fn len_hint(seq: &Bound<'_, PyAny>) -> usize {
+    if seq.is_instance_of::<PyString>() {
+        0
+    } else {
+        seq.len().unwrap_or(0)
+    }
+}
+
 /// Exact `list` or `tuple` whose items can be read as borrowed pointers
 /// without refcount churn.
 trait BorrowedSeq<'py> {
@@ -1521,12 +1530,7 @@ impl PyQuantileSummary {
     /// Reduces a sequence of finite floats into exact order statistics.
     #[staticmethod]
     fn from_values(values: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let cap = if values.is_instance_of::<PyString>() {
-            0
-        } else {
-            values.len().unwrap_or(0)
-        };
-        let mut reducer = QuantileReducer::with_capacity(cap);
+        let mut reducer = QuantileReducer::with_capacity(len_hint(values));
         for_each_py_f64(values, |val| reducer.observe(val))?;
         let inner = reducer.finish().map_err(value_err)?;
         Ok(Self { inner })
@@ -2135,12 +2139,7 @@ impl PyParetoArchive {
         payload: Py<PyAny>,
         objectives: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        let cap = if objectives.is_instance_of::<PyString>() {
-            0
-        } else {
-            objectives.len().unwrap_or(0)
-        };
-        let mut objs = Vec::with_capacity(cap);
+        let mut objs = Vec::with_capacity(len_hint(objectives));
         for_each_py_f64(objectives, |v| {
             objs.push(v);
             Ok(())
