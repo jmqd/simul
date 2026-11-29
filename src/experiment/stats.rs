@@ -960,17 +960,25 @@ fn prepare_unique_replications<O, E>(
     if strictly_sorted {
         return Ok((candidate, OrderedRecords::Slice(records)));
     }
-    let mut ordered: Vec<&TrialRecord<O, E>> = records.iter().collect();
+    sort_unique_refs(records.iter().collect(), candidate).map(|ordered| (candidate, ordered))
+}
+
+/// Sorts record references by replication, rejecting duplicate replications.
+fn sort_unique_refs<O, E>(
+    mut ordered: Vec<&TrialRecord<O, E>>,
+    candidate: CandidateId,
+) -> Result<OrderedRecords<'_, O, E>, PairedCompareError> {
     ordered.sort_unstable_by_key(|record| record.key.replication());
-    for pair in ordered.windows(2) {
-        if pair[0].key.replication() == pair[1].key.replication() {
-            return Err(PairedCompareError::DuplicateReplication {
-                candidate,
-                replication: pair[0].key.replication(),
-            });
-        }
+    if let Some(pair) = ordered
+        .windows(2)
+        .find(|pair| pair[0].key.replication() == pair[1].key.replication())
+    {
+        return Err(PairedCompareError::DuplicateReplication {
+            candidate,
+            replication: pair[0].key.replication(),
+        });
     }
-    Ok((candidate, OrderedRecords::Refs(ordered)))
+    Ok(OrderedRecords::Refs(ordered))
 }
 
 /// Evaluates one record under the declared failure and non-finite policies.
@@ -1335,21 +1343,12 @@ impl CandidateSpan {
             return Ok(OrderedRecords::Slice(&records[self.start..self.end]));
         }
         let mut ordered = Vec::with_capacity(self.count);
-        for record in records {
-            if record.key.candidate() == candidate {
-                ordered.push(record);
-            }
-        }
-        ordered.sort_unstable_by_key(|record| record.key.replication());
-        for pair in ordered.windows(2) {
-            if pair[0].key.replication() == pair[1].key.replication() {
-                return Err(PairedCompareError::DuplicateReplication {
-                    candidate,
-                    replication: pair[0].key.replication(),
-                });
-            }
-        }
-        Ok(OrderedRecords::Refs(ordered))
+        ordered.extend(
+            records
+                .iter()
+                .filter(|record| record.key.candidate() == candidate),
+        );
+        sort_unique_refs(ordered, candidate)
     }
 }
 
