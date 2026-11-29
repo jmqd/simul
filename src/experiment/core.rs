@@ -80,12 +80,14 @@ const BLAKE3_KEYED_START_FLAGS: u32 = BLAKE3_KEYED_HASH | BLAKE3_CHUNK_START;
 /// Combined `BLAKE3` flags for the final block of a multi-block keyed chunk.
 const BLAKE3_KEYED_END_FLAGS: u32 = BLAKE3_KEYED_HASH | BLAKE3_CHUNK_END | BLAKE3_ROOT;
 
-/// Unpacks 32 little-endian bytes into 8 `u32` words.
+/// Unpacks the first `4 * N` little-endian bytes of `bytes` into `N` `u32`
+/// words.
 #[inline]
-const fn words_from_le_bytes_32(bytes: &[u8; 32]) -> [u32; 8] {
-    let mut words = [0_u32; 8];
+const fn le_words<const N: usize>(bytes: &[u8]) -> [u32; N] {
+    assert!(bytes.len() >= 4 * N);
+    let mut words = [0_u32; N];
     let mut idx = 0;
-    while idx < 8 {
+    while idx < N {
         let base = idx * 4;
         words[idx] = u32::from_le_bytes([
             bytes[base],
@@ -98,23 +100,15 @@ const fn words_from_le_bytes_32(bytes: &[u8; 32]) -> [u32; 8] {
     words
 }
 
-/// Unpacks the first 64 little-endian bytes of `bytes` into 16 `u32` words.
-#[inline]
-const fn words_from_le_bytes_64(bytes: &[u8]) -> [u32; 16] {
-    assert!(bytes.len() >= BLAKE3_BLOCK_LEN);
-    let mut words = [0_u32; 16];
+/// Copies `src` into `out` at `pos`, returning the position after it.
+const fn put_bytes(out: &mut [u8], mut pos: usize, src: &[u8]) -> usize {
     let mut idx = 0;
-    while idx < 16 {
-        let base = idx * 4;
-        words[idx] = u32::from_le_bytes([
-            bytes[base],
-            bytes[base + 1],
-            bytes[base + 2],
-            bytes[base + 3],
-        ]);
+    while idx < src.len() {
+        out[pos] = src[idx];
+        pos += 1;
         idx += 1;
     }
-    words
+    pos
 }
 
 /// Packs 8 `u32` words into 32 little-endian bytes.
@@ -273,7 +267,7 @@ fn fill_trial_block0_cv(
     slot: usize,
 ) -> [u32; 8] {
     let bit = 1_u8 << slot;
-    let mut cv = words_from_le_bytes_32(master);
+    let mut cv = le_words(master);
     blake3_compress_chunk0(
         &mut cv,
         &TRIAL_PREFIX_BLOCK0_WORDS[slot],
@@ -312,7 +306,7 @@ const TRIAL_PREFIX_BLOCK0_WORDS: [[u32; 16]; 8] = {
     let mut words = [[0; 16]; 8];
     let mut slot = 0;
     while slot < words.len() {
-        words[slot] = words_from_le_bytes_64(TRIAL_PREFIXES[slot]);
+        words[slot] = le_words(TRIAL_PREFIXES[slot]);
         slot += 1;
     }
     words
@@ -328,32 +322,10 @@ const fn derivation_prefix_len(namespace: &[u8], suffix: &[u8]) -> usize {
 /// `ROOT_NAMESPACE || (namespace.len() as u64).to_le_bytes() || namespace || suffix`.
 const fn build_derivation_prefix<const N: usize>(namespace: &[u8], suffix: &[u8]) -> [u8; N] {
     let mut out = [0_u8; N];
-    let mut pos = 0;
-    let mut idx = 0;
-    while idx < ROOT_NAMESPACE.len() {
-        out[pos] = ROOT_NAMESPACE[idx];
-        pos += 1;
-        idx += 1;
-    }
-    let len_bytes = (namespace.len() as u64).to_le_bytes();
-    let mut idx = 0;
-    while idx < len_bytes.len() {
-        out[pos] = len_bytes[idx];
-        pos += 1;
-        idx += 1;
-    }
-    let mut idx = 0;
-    while idx < namespace.len() {
-        out[pos] = namespace[idx];
-        pos += 1;
-        idx += 1;
-    }
-    let mut idx = 0;
-    while idx < suffix.len() {
-        out[pos] = suffix[idx];
-        pos += 1;
-        idx += 1;
-    }
+    let mut pos = put_bytes(&mut out, 0, ROOT_NAMESPACE);
+    pos = put_bytes(&mut out, pos, &(namespace.len() as u64).to_le_bytes());
+    pos = put_bytes(&mut out, pos, namespace);
+    pos = put_bytes(&mut out, pos, suffix);
     assert!(pos == N, "derivation prefix length mismatch");
     out
 }
@@ -479,13 +451,8 @@ impl MasterSeed {
     /// Creates a master seed from a little-endian `u64`, with remaining bytes zero.
     #[must_use]
     pub const fn from_u64(value: u64) -> Self {
-        let encoded = value.to_le_bytes();
         let mut bytes = [0_u8; 32];
-        let mut index = 0;
-        while index < encoded.len() {
-            bytes[index] = encoded[index];
-            index += 1;
-        }
+        put_bytes(&mut bytes, 0, &value.to_le_bytes());
         Self(bytes)
     }
 
@@ -855,10 +822,10 @@ impl SeedDeriver {
         let mut block = [0_u8; BLAKE3_BLOCK_LEN];
         block[..PROPOSAL_PREFIX.len()].copy_from_slice(&PROPOSAL_PREFIX);
         block[PROPOSAL_PREFIX.len()..INPUT_LEN].copy_from_slice(&token.to_le_bytes());
-        let mut cv = words_from_le_bytes_32(&self.master.0);
+        let mut cv = le_words(&self.master.0);
         blake3_compress_chunk0(
             &mut cv,
-            &words_from_le_bytes_64(&block),
+            &le_words(&block),
             INPUT_LEN_U32,
             BLAKE3_KEYED_SINGLE_FLAGS,
         );
@@ -876,10 +843,10 @@ impl SeedDeriver {
         block[PROPOSAL_PREFIX.len()..PROPOSAL_PREFIX.len() + 8]
             .copy_from_slice(&token.to_le_bytes());
         block[PROPOSAL_PREFIX.len() + 8..INPUT_LEN].copy_from_slice(&dimension.to_le_bytes());
-        let mut cv = words_from_le_bytes_32(&self.master.0);
+        let mut cv = le_words(&self.master.0);
         blake3_compress_chunk0(
             &mut cv,
-            &words_from_le_bytes_64(&block),
+            &le_words(&block),
             INPUT_LEN_U32,
             BLAKE3_KEYED_SINGLE_FLAGS,
         );
@@ -945,7 +912,7 @@ impl SeedDeriver {
                 let block_len = u32::try_from(rem_len).unwrap_or(BLAKE3_BLOCK_LEN_U32);
                 blake3_compress_chunk0_outlined(
                     &mut cv,
-                    &words_from_le_bytes_64(&block),
+                    &le_words(&block),
                     block_len,
                     BLAKE3_KEYED_END_FLAGS,
                 );
