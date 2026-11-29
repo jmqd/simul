@@ -347,63 +347,50 @@ impl<C> ParetoArchive<C> {
         if pos > 0 && staircase[pos - 1].s1 >= y {
             return false;
         }
-        if pos < staircase.len() && staircase[pos].s0 == x {
-            if staircase[pos].s1 > y {
-                return false;
-            }
-            if staircase[pos].s1 == y {
-                let entry = ParetoEntry {
-                    candidate,
-                    payload,
-                    objectives,
-                };
-                if let Some(insert_pos) = slot {
-                    self.entries.insert(insert_pos, entry);
-                    entry_keys.insert(insert_pos, [x, y]);
-                } else {
-                    self.entries.push(entry);
-                    entry_keys.push([x, y]);
-                }
-                return true;
-            }
+        let same_x = pos < staircase.len() && staircase[pos].s0 == x;
+        if same_x && staircase[pos].s1 > y {
+            return false;
         }
-
-        let evict_end = pos + staircase[pos..].partition_point(|pt| pt.s1 <= y);
-        let point = StaircasePoint {
-            s0: x,
-            s1: y,
-            x: objectives[0],
-            y: objectives[1],
-        };
-        let insert_pos = if evict_end == pos {
-            staircase.insert(pos, point);
+        let insert_pos = if same_x && staircase[pos].s1 == y {
             slot
         } else {
-            staircase[pos] = point;
-            if evict_end > pos + 1 {
-                staircase.drain(pos + 1..evict_end);
+            let evict_end = pos + staircase[pos..].partition_point(|pt| pt.s1 <= y);
+            let point = StaircasePoint {
+                s0: x,
+                s1: y,
+                x: objectives[0],
+                y: objectives[1],
+            };
+            if evict_end == pos {
+                staircase.insert(pos, point);
+                slot
+            } else {
+                staircase[pos] = point;
+                if evict_end > pos + 1 {
+                    staircase.drain(pos + 1..evict_end);
+                }
+                let mut write = 0;
+                let mut new_slot = 0;
+                for read in 0..self.entries.len() {
+                    let [k0, k1] = entry_keys[read];
+                    // Exact ties (k0 == x && k1 == y) took the branch above, so
+                    // k0 <= x && k1 <= y holds iff (x, y) strictly dominates (k0, k1).
+                    if k0 <= x && k1 <= y {
+                        continue;
+                    }
+                    if self.entries[read].candidate < candidate {
+                        new_slot += 1;
+                    }
+                    if write != read {
+                        self.entries.swap(write, read);
+                        entry_keys[write] = [k0, k1];
+                    }
+                    write += 1;
+                }
+                self.entries.truncate(write);
+                entry_keys.truncate(write);
+                slot.map(|_| new_slot)
             }
-            let mut write = 0;
-            let mut new_slot = 0;
-            for read in 0..self.entries.len() {
-                let [k0, k1] = entry_keys[read];
-                // Because an exact tie (k0 == x && k1 == y) returned above,
-                // k0 <= x && k1 <= y holds iff (x, y) strictly dominates (k0, k1).
-                if k0 <= x && k1 <= y {
-                    continue;
-                }
-                if self.entries[read].candidate < candidate {
-                    new_slot += 1;
-                }
-                if write != read {
-                    self.entries.swap(write, read);
-                    entry_keys[write] = [k0, k1];
-                }
-                write += 1;
-            }
-            self.entries.truncate(write);
-            entry_keys.truncate(write);
-            slot.map(|_| new_slot)
         };
 
         let entry = ParetoEntry {
