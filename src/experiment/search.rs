@@ -173,11 +173,6 @@ impl<C> PendingProposals<C> {
         }
     }
 
-    /// Reserves room for `additional` newly issued tokens.
-    fn reserve(&mut self, additional: usize) {
-        self.window.reserve(additional);
-    }
-
     /// Returns the window index of `token`, if it lies inside the window.
     fn slot(&self, token: ProposalToken) -> Option<usize> {
         let offset = token.value().checked_sub(self.first_token)?;
@@ -208,11 +203,6 @@ impl<C> PendingProposals<C> {
         };
         self.outstanding -= 1;
         Some(candidate)
-    }
-
-    /// Returns the number of untold candidates.
-    const fn len(&self) -> usize {
-        self.outstanding
     }
 }
 
@@ -365,7 +355,7 @@ impl<C: fmt::Debug, S: fmt::Debug, P: fmt::Debug, G> fmt::Debug for SeededRandom
             .field("budget", &self.budget)
             .field("asked", &self.next_token)
             .field("told", &self.told_count)
-            .field("outstanding", &self.pending.len())
+            .field("outstanding", &self.pending.outstanding)
             .field("policy", &self.policy)
             .field("best", &self.best)
             .finish_non_exhaustive()
@@ -628,7 +618,7 @@ where
             return Vec::new();
         }
         let mut asked = Vec::with_capacity(count);
-        self.pending.reserve(count);
+        self.pending.window.reserve(count);
         // Roll back newly pushed proposals if the generator or `Clone` panics,
         // leaving no outstanding tokens the caller never received.
         let mut rollback = PendingRollback {
@@ -664,7 +654,7 @@ where
     }
 
     fn status(&self) -> SearchStatus {
-        let outstanding = u64::try_from(self.pending.len()).unwrap_or(u64::MAX);
+        let outstanding = u64::try_from(self.pending.outstanding).unwrap_or(u64::MAX);
         SearchStatus {
             budget: self.budget,
             asked: self.next_token,
