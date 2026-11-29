@@ -200,12 +200,7 @@ impl QuantileReducer {
         // All stored observations are finite and have -0.0 canonicalized to
         // +0.0, so IEEE float ordering is a total order identical to total_cmp.
         self.values.sort_unstable_by(|&a, &b| cmp_finite_f64(a, b));
-        let finite_span = (self.values[self.values.len() - 1] - self.values[0]).is_finite();
-        let mean = overflow_safe_weighted_mean(self.values.iter().copied(), None, finite_span);
-        Ok(QuantileSummary {
-            sorted: self.values,
-            mean,
-        })
+        Ok(QuantileSummary::from_sorted(self.values))
     }
 }
 
@@ -223,6 +218,13 @@ pub struct QuantileSummary {
 }
 
 impl QuantileSummary {
+    /// Wraps non-empty ascending finite observations with their overflow-safe mean.
+    fn from_sorted(sorted: Vec<f64>) -> Self {
+        let finite_span = (sorted[sorted.len() - 1] - sorted[0]).is_finite();
+        let mean = overflow_safe_weighted_mean(sorted.iter().copied(), None, finite_span);
+        Self { sorted, mean }
+    }
+
     /// Returns the number of observations in the summary.
     #[must_use]
     pub fn count(&self) -> u64 {
@@ -399,12 +401,7 @@ impl QuantileSummary {
         }
         combined.extend_from_slice(&self.sorted[i..]);
         combined.extend_from_slice(&other.sorted[j..]);
-        let finite_span = (combined[combined.len() - 1] - combined[0]).is_finite();
-        let mean = overflow_safe_weighted_mean(combined.iter().copied(), None, finite_span);
-        Self {
-            sorted: combined,
-            mean,
-        }
+        Self::from_sorted(combined)
     }
 }
 
@@ -457,25 +454,22 @@ fn overflow_safe_weighted_mean(
             let step = 1.0 / weight_sum;
             mean = step.mul_add(value - mean, mean);
         }
-        if let Some((value, weight)) = partial {
-            if weight > 0.0 {
-                weight_sum += weight;
-                let step = weight / weight_sum;
-                mean = step.mul_add(value - mean, mean);
-            }
-        }
     } else {
         for value in values {
             weight_sum += 1.0;
             let step = 1.0 / weight_sum;
             mean = interpolate_safe(mean, value, step);
         }
-        if let Some((value, weight)) = partial {
-            if weight > 0.0 {
-                weight_sum += weight;
-                let step = weight / weight_sum;
-                mean = interpolate_safe(mean, value, step);
-            }
+    }
+    if let Some((value, weight)) = partial {
+        if weight > 0.0 {
+            weight_sum += weight;
+            let step = weight / weight_sum;
+            mean = if finite_span {
+                step.mul_add(value - mean, mean)
+            } else {
+                interpolate_safe(mean, value, step)
+            };
         }
     }
     mean
