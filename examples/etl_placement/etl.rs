@@ -334,6 +334,35 @@ struct LoopEnv<'a> {
     status_debounce_ticks: Tick,
 }
 
+/// Borrows an `EtlAgent`'s `LoopEnv` fields, leaving its loops free to borrow.
+macro_rules! loop_env {
+    ($agent:ident) => {
+        LoopEnv {
+            config: &$agent.config,
+            recorder: &$agent.recorder,
+            net: &mut $agent.net,
+            apply_from: &$agent.apply_from,
+            next_id: &mut $agent.next_id,
+            dest_queue: &mut $agent.dest_queue,
+            writes: &mut $agent.writes,
+            next_dest_due: &mut $agent.next_dest_due,
+            status_debounce_ticks: $agent.status_debounce_ticks,
+        }
+    };
+}
+
+/// The stream loop `id`, or `None` when its catch-up worker is gone.
+fn stream_loop<'a>(
+    apply: &'a mut StreamLoop,
+    workers: &'a mut [Option<Worker>],
+    id: LoopId,
+) -> Option<&'a mut StreamLoop> {
+    match id {
+        LoopId::Apply => Some(apply),
+        LoopId::Catchup(worker) => workers[worker].as_mut().map(|entry| &mut entry.lp),
+    }
+}
+
 impl LoopEnv<'_> {
     const fn id(&mut self) -> u64 {
         let id = *self.next_id;
@@ -890,26 +919,10 @@ impl EtlAgent {
                 .as_ref()
                 .is_some_and(|entry| entry.lp.conn.is_some() && entry.catchup_script.is_none()),
         };
-        let lp = match id {
-            LoopId::Apply => &mut self.apply.lp,
-            LoopId::Catchup(worker) => {
-                let Some(entry) = self.workers[worker].as_mut() else {
-                    return;
-                };
-                &mut entry.lp
-            }
+        let Some(lp) = stream_loop(&mut self.apply.lp, &mut self.workers, id) else {
+            return;
         };
-        let mut env = LoopEnv {
-            config: &self.config,
-            recorder: &self.recorder,
-            net: &mut self.net,
-            apply_from: &self.apply_from,
-            next_id: &mut self.next_id,
-            dest_queue: &mut self.dest_queue,
-            writes: &mut self.writes,
-            next_dest_due: &mut self.next_dest_due,
-            status_debounce_ticks: self.status_debounce_ticks,
-        };
+        let mut env = loop_env!(self);
         let reading = streaming && lp.checkpoint.is_none() && !lp.paused && !lp.reached();
         if reading {
             let mut budget = lp.carry + rows_per_tick;
@@ -1028,14 +1041,8 @@ impl EtlAgent {
     }
 
     fn on_loop_write(&mut self, id: LoopId, write: u64, now: Tick) {
-        let lp = match id {
-            LoopId::Apply => &mut self.apply.lp,
-            LoopId::Catchup(worker) => {
-                let Some(entry) = self.workers[worker].as_mut() else {
-                    return;
-                };
-                &mut entry.lp
-            }
+        let Some(lp) = stream_loop(&mut self.apply.lp, &mut self.workers, id) else {
+            return;
         };
         match lp.inflight.take() {
             Some((inflight, batch, started)) if inflight == write => {
@@ -1056,18 +1063,7 @@ impl EtlAgent {
                     );
                     lp.checkpoint = Some((job, batch.commit_lsn, now));
                 } else {
-                    let mut env = LoopEnv {
-                        config: &self.config,
-                        recorder: &self.recorder,
-                        net: &mut self.net,
-                        apply_from: &self.apply_from,
-                        next_id: &mut self.next_id,
-                        dest_queue: &mut self.dest_queue,
-                        writes: &mut self.writes,
-                        next_dest_due: &mut self.next_dest_due,
-                        status_debounce_ticks: self.status_debounce_ticks,
-                    };
-                    env.after_flush(id, lp, now);
+                    loop_env!(self).after_flush(id, lp, now);
                 }
             }
             other => lp.inflight = other,
@@ -1075,14 +1071,8 @@ impl EtlAgent {
     }
 
     fn on_loop_checkpoint(&mut self, id: LoopId, job: u64, now: Tick) {
-        let lp = match id {
-            LoopId::Apply => &mut self.apply.lp,
-            LoopId::Catchup(worker) => {
-                let Some(entry) = self.workers[worker].as_mut() else {
-                    return;
-                };
-                &mut entry.lp
-            }
+        let Some(lp) = stream_loop(&mut self.apply.lp, &mut self.workers, id) else {
+            return;
         };
         match lp.checkpoint.take() {
             Some((pending, lsn, started)) if pending == job => {
@@ -1108,18 +1098,7 @@ impl EtlAgent {
                 if let Some(next) = promotion {
                     lp.checkpoint = Some((next, lsn, now));
                 } else {
-                    let mut env = LoopEnv {
-                        config: &self.config,
-                        recorder: &self.recorder,
-                        net: &mut self.net,
-                        apply_from: &self.apply_from,
-                        next_id: &mut self.next_id,
-                        dest_queue: &mut self.dest_queue,
-                        writes: &mut self.writes,
-                        next_dest_due: &mut self.next_dest_due,
-                        status_debounce_ticks: self.status_debounce_ticks,
-                    };
-                    env.after_flush(id, lp, now);
+                    loop_env!(self).after_flush(id, lp, now);
                 }
             }
             other => lp.checkpoint = other,
@@ -1607,27 +1586,7 @@ impl EtlAgent {
     // ---- destination client pool -------------------------------------------
 
     fn submit_write(&mut self, owner: Owner, parts: u64, bytes_each: f64, kind: HttpKind) -> u64 {
-        let write = self.id();
-        let rounded = to_u64(bytes_each.round());
-        for _ in 0..parts {
-            let id = self.id();
-            self.dest_queue.push_back(Request {
-                id,
-                write,
-                bytes: rounded,
-                kind,
-                of: write,
-            });
-        }
-        self.writes.insert(
-            write,
-            Write {
-                owner,
-                parts_left: parts,
-            },
-        );
-        self.next_dest_due = 0;
-        write
+        loop_env!(self).submit_write(owner, parts, bytes_each, kind)
     }
 
     fn run_dest_pool(&mut self, now: Tick) {
