@@ -1781,51 +1781,30 @@ where
     }
 }
 
-/// Extracts a `usize` from a borrowed `PyObject` pointer when it is an exact `PyLong`.
+/// Extracts an integer from a borrowed `PyObject` pointer when it is an exact
+/// `PyLong`, via `convert` (`PyLong_AsSize_t` or `PyLong_AsLongLong`), whose
+/// `error_value` result may signal a pending Python exception.
 #[inline]
-fn extract_borrowed_usize(
+fn extract_borrowed_int<T: Copy + PartialEq>(
     py: Python<'_>,
     item: *mut ffi::PyObject,
     long_type: *mut ffi::PyTypeObject,
-) -> PyResult<Option<usize>> {
+    convert: unsafe extern "C" fn(*mut ffi::PyObject) -> T,
+    error_value: T,
+) -> PyResult<Option<T>> {
     // SAFETY: Caller holds the GIL and `item` is a valid borrowed `PyObject` pointer.
-    // For exact `PyLong`, `PyLong_AsSize_t` executes no Python code.
+    // For exact `PyLong`, `convert` executes no Python code.
     unsafe {
-        if ffi::Py_TYPE(item) == long_type {
-            let v = ffi::PyLong_AsSize_t(item);
-            if v == usize::MAX {
-                if let Some(err) = PyErr::take(py) {
-                    return Err(err);
-                }
-            }
-            Ok(Some(v))
-        } else {
-            Ok(None)
+        if ffi::Py_TYPE(item) != long_type {
+            return Ok(None);
         }
-    }
-}
-
-/// Extracts an `i64` from a borrowed `PyObject` pointer when it is an exact `PyLong`.
-#[inline]
-fn extract_borrowed_i64(
-    py: Python<'_>,
-    item: *mut ffi::PyObject,
-    long_type: *mut ffi::PyTypeObject,
-) -> PyResult<Option<i64>> {
-    // SAFETY: Caller holds the GIL and `item` is a valid borrowed `PyObject` pointer.
-    // For exact `PyLong`, `PyLong_AsLongLong` executes no Python code.
-    unsafe {
-        if ffi::Py_TYPE(item) == long_type {
-            let v = ffi::PyLong_AsLongLong(item);
-            if v == -1 {
-                if let Some(err) = PyErr::take(py) {
-                    return Err(err);
-                }
+        let v = convert(item);
+        if v == error_value {
+            if let Some(err) = PyErr::take(py) {
+                return Err(err);
             }
-            Ok(Some(v))
-        } else {
-            Ok(None)
         }
+        Ok(Some(v))
     }
 }
 
@@ -1864,10 +1843,13 @@ impl PyMixedCrossEntropyOptimizer {
                 Ok(extract_borrowed_f64(item, float_type).map(MixedValue::Continuous))
             }
             MixedDimension::Categorical { .. } => {
-                Ok(extract_borrowed_usize(py, item, long_type)?.map(MixedValue::Category))
+                let v =
+                    extract_borrowed_int(py, item, long_type, ffi::PyLong_AsSize_t, usize::MAX)?;
+                Ok(v.map(MixedValue::Category))
             }
             MixedDimension::Integer { .. } => {
-                Ok(extract_borrowed_i64(py, item, long_type)?.map(MixedValue::Integer))
+                let v = extract_borrowed_int(py, item, long_type, ffi::PyLong_AsLongLong, -1)?;
+                Ok(v.map(MixedValue::Integer))
             }
         }
     }
