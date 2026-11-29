@@ -266,7 +266,6 @@ fn fill_trial_block0_cv(
     master_words: [u64; 4],
     slot: usize,
 ) -> [u32; 8] {
-    let bit = 1_u8 << slot;
     let mut cv = le_words(master);
     blake3_compress_chunk0(
         &mut cv,
@@ -274,15 +273,13 @@ fn fill_trial_block0_cv(
         BLAKE3_BLOCK_LEN_U32,
         BLAKE3_KEYED_START_FLAGS,
     );
-    let mask = cache.valid_mask.get();
-    if mask != 0 && cache.master.get() == master_words {
-        cache.cvs[slot].set(cv);
-        cache.valid_mask.set(mask | bit);
-    } else {
+    let mut mask = cache.valid_mask.get();
+    if mask == 0 || cache.master.get() != master_words {
         cache.master.set(master_words);
-        cache.cvs[slot].set(cv);
-        cache.valid_mask.set(bit);
+        mask = 0;
     }
+    cache.cvs[slot].set(cv);
+    cache.valid_mask.set(mask | (1_u8 << slot));
     cv
 }
 
