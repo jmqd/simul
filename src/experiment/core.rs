@@ -2744,6 +2744,15 @@ mod tests {
         )
     }
 
+    /// A record of candidate 1 under master seed 9 and common group 0.
+    fn record(replication: u32, result: Result<f64, &str>) -> TrialRecord<f64, &str> {
+        TrialRecord {
+            key: TrialId::new(CandidateId::new(1), ReplicationId::new(replication)),
+            replay: context(MasterSeed::from_u64(9), 1, replication, 0).replay_key(),
+            result,
+        }
+    }
+
     #[test]
     fn v1_seed_vectors_are_frozen() {
         let master = MasterSeed::from_u64(0x0123_4567_89ab_cdef);
@@ -3036,12 +3045,7 @@ mod tests {
 
     #[test]
     fn scalar_aggregation_reports_overflow_independently_of_non_finite_policy() {
-        let master = MasterSeed::from_u64(9);
-        let records = [f64::MAX, -f64::MAX].map(|value| TrialRecord {
-            key: TrialId::new(CandidateId::new(1), ReplicationId::new(0)),
-            replay: context(master, 1, 0, 0).replay_key(),
-            result: Ok::<f64, &str>(value),
-        });
+        let records = [f64::MAX, -f64::MAX].map(|value| record(0, Ok(value)));
         for policy in [NonFinitePolicy::Ignore, NonFinitePolicy::RejectCandidate] {
             assert_eq!(
                 Err(AggregateError::ArithmeticOverflow),
@@ -3052,13 +3056,8 @@ mod tests {
 
     #[test]
     fn scalar_aggregation_rejection_precedes_arithmetic_overflow() {
-        let master = MasterSeed::from_u64(9);
-        let records =
-            [Ok(f64::MAX), Ok(-f64::MAX), Ok(f64::NAN), Err("physics")].map(|result| TrialRecord {
-                key: TrialId::new(CandidateId::new(1), ReplicationId::new(0)),
-                replay: context(master, 1, 0, 0).replay_key(),
-                result,
-            });
+        let records = [Ok(f64::MAX), Ok(-f64::MAX), Ok(f64::NAN), Err("physics")]
+            .map(|result| record(0, result));
         assert_eq!(
             Err(AggregateError::EvaluationFailed { failures: 1 }),
             aggregate_scalar(
@@ -3090,23 +3089,10 @@ mod tests {
 
     #[test]
     fn scalar_failure_and_non_finite_policies_are_explicit() {
-        let master = MasterSeed::from_u64(9);
         let records = vec![
-            TrialRecord {
-                key: TrialId::new(CandidateId::new(1), ReplicationId::new(0)),
-                replay: context(master, 1, 0, 0).replay_key(),
-                result: Ok::<f64, &str>(1.0),
-            },
-            TrialRecord {
-                key: TrialId::new(CandidateId::new(1), ReplicationId::new(1)),
-                replay: context(master, 1, 1, 0).replay_key(),
-                result: Ok(f64::NAN),
-            },
-            TrialRecord {
-                key: TrialId::new(CandidateId::new(1), ReplicationId::new(2)),
-                replay: context(master, 1, 2, 0).replay_key(),
-                result: Err("physics"),
-            },
+            record(0, Ok(1.0)),
+            record(1, Ok(f64::NAN)),
+            record(2, Err("physics")),
         ];
         assert_eq!(
             Err(AggregateError::EvaluationFailed { failures: 1 }),
