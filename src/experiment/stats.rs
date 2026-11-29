@@ -502,33 +502,17 @@ pub fn aggregate_quantiles<O, E>(
     let candidate = validate_candidate_records(records)?;
     let requested = u32::try_from(records.len()).map_err(|_| AggregateError::TooManyRecords)?;
     let mut reducer = QuantileReducer::with_capacity(records.len());
-    let mut completed = 0_u32;
     let mut failed = 0_u32;
     let mut non_finite = 0_u32;
     for record in records {
-        let value = record.result.as_ref().map_or_else(
-            |_| {
-                failed += 1;
-                match failure_policy {
-                    FailurePolicy::RejectCandidate | FailurePolicy::Ignore => None,
-                    FailurePolicy::ReplaceWith(value) => Some(value),
-                }
-            },
-            |outcome| {
-                completed += 1;
-                FiniteValue::new(score(outcome)).map_or_else(
-                    |_| {
-                        non_finite += 1;
-                        match non_finite_policy {
-                            NonFinitePolicy::RejectCandidate | NonFinitePolicy::Ignore => None,
-                            NonFinitePolicy::ReplaceWith(value) => Some(value),
-                        }
-                    },
-                    Some,
-                )
-            },
-        );
-        if let Some(value) = value {
+        if let Some(value) = extract_policy_value(
+            record,
+            &score,
+            failure_policy,
+            non_finite_policy,
+            &mut failed,
+            &mut non_finite,
+        ) {
             reducer.observe_finite(value.get());
         }
     }
@@ -546,7 +530,7 @@ pub fn aggregate_quantiles<O, E>(
     Ok(CandidateSummary {
         candidate,
         requested,
-        completed,
+        completed: requested - failed,
         failed,
         statistics,
     })
