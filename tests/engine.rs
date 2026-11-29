@@ -1587,9 +1587,10 @@ fn unknown_destination_policy_counts_halts_or_panics() {
     use simul::UnknownDestinationPolicy;
 
     // Default Drop counts unknown sends without halting.
-    let mut dropped = Simulation::<()>::builder(Halt::AtTime(5))
-        .agent(periodic_producer("sender", 1, "missing"))
-        .build_or_panic();
+    let unknown_sender = || {
+        Simulation::<()>::builder(Halt::AtTime(5)).agent(periodic_producer("sender", 1, "missing"))
+    };
+    let mut dropped = unknown_sender().build_or_panic();
     assert_eq!(
         UnknownDestinationPolicy::Drop,
         dropped.unknown_destination_policy()
@@ -1600,8 +1601,7 @@ fn unknown_destination_policy_counts_halts_or_panics() {
     assert_eq!(5, dropped.unknown_destination_count());
 
     // Halt stops after the first offending tick with a clear halt reason.
-    let mut halted = Simulation::<()>::builder(Halt::AtTime(5))
-        .agent(periodic_producer("sender", 1, "missing"))
+    let mut halted = unknown_sender()
         .unknown_destination_policy(UnknownDestinationPolicy::Halt)
         .build_or_panic();
     halted.run();
@@ -1628,8 +1628,7 @@ fn unknown_destination_policy_counts_halts_or_panics() {
     );
 
     // Panic marks the simulation Failed.
-    let mut panicked = Simulation::<()>::builder(Halt::AtTime(5))
-        .agent(periodic_producer("sender", 1, "missing"))
+    let mut panicked = unknown_sender()
         .unknown_destination_policy(UnknownDestinationPolicy::Panic)
         .build_or_panic();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| panicked.run()));
@@ -1713,76 +1712,54 @@ fn multi_message_drain_handles_bursts_limits_sleep_in_progress_and_sparse_mode()
 
 #[test]
 fn multi_message_drain_stops_on_sleep_or_in_progress_and_matches_sparse_mode() {
-    let initial: Vec<Message<u32>> = (0..5).map(|i| Message::new(0, i)).collect();
+    // Beyond 64 agents the sparse schedule serves the run instead of scans.
+    let run =
+        |idle: usize| {
+            let worker = BatchWorker {
+                seen: Vec::new(),
+                sleep_on: Some(1),
+                in_progress_once: Some(3),
+            };
+            let mut agents = vec![
+                AgentInitializer::reactive("worker", worker)
+                    .drain_all_messages()
+                    .initial_queue((0..5).map(|i| Message::new(0, i))),
+            ];
+            agents.extend((0..idle).map(|idx| {
+                AgentInitializer::reactive(format!("idle-{idx}"), BatchWorker::default())
+            }));
+            let mut simulation = Simulation::builder(Halt::AtTime(10))
+                .agents(agents)
+                .build_or_panic();
+            simulation.run();
+            seen_times(&simulation)
+        };
     // Sleep and InProgress both stop draining mid-tick.
-    let mut controlled = Simulation::builder(Halt::AtTime(10))
-        .agent(
-            AgentInitializer::reactive(
-                "worker",
-                BatchWorker {
-                    seen: Vec::new(),
-                    sleep_on: Some(1),
-                    in_progress_once: Some(3),
-                },
-            )
-            .drain_all_messages()
-            .initial_queue(initial),
-        )
-        .build_or_panic();
-    controlled.run();
-    let controlled_times = seen_times(&controlled);
     // Tick 0: 0 (Done), 1 (Done + sleep_for(3) -> stops drain, wakes at tick 3).
     // Tick 3: 2 (Done), 3 (InProgress -> pushed back, stops drain).
     // Tick 4: 3 (Done), 4 (Done).
+    let controlled_times = run(0);
     assert_eq!(
         vec![(0, 0), (0, 1), (3, 2), (3, 3), (4, 3), (4, 4)],
         controlled_times
     );
-
-    // Sparse (>64 agents) matches dense identically.
-    let mut sparse_builder = Simulation::builder(Halt::AtTime(10)).agent(
-        AgentInitializer::reactive(
-            "worker",
-            BatchWorker {
-                seen: Vec::new(),
-                sleep_on: Some(1),
-                in_progress_once: Some(3),
-            },
-        )
-        .drain_all_messages()
-        .initial_queue((0..5).map(|i| Message::new(0, i))),
-    );
-    for idx in 0..70 {
-        sparse_builder = sparse_builder.agent(AgentInitializer::reactive(
-            format!("idle-{idx}"),
-            BatchWorker::default(),
-        ));
-    }
-    let mut sparse = sparse_builder.build_or_panic();
-    sparse.run();
-    let sparse_times = seen_times(&sparse);
-    assert_eq!(controlled_times, sparse_times);
+    assert_eq!(controlled_times, run(70), "sparse matches dense");
 }
 
 #[test]
 fn structured_trace_records_events_exports_jsonl_and_perfetto_without_perturbing_run() {
     use simul::trace::TraceEventKind;
 
-    let mut plain = Simulation::<()>::builder(Halt::AtTime(10))
-        .agents([
+    let model = || {
+        Simulation::<()>::builder(Halt::AtTime(10)).agents([
             periodic_producer("producer", 2, "consumer"),
             periodic_consumer("consumer", 3),
         ])
-        .build_or_panic();
+    };
+    let mut plain = model().build_or_panic();
     plain.run();
 
-    let mut traced = Simulation::<()>::builder(Halt::AtTime(10))
-        .agents([
-            periodic_producer("producer", 2, "consumer"),
-            periodic_consumer("consumer", 3),
-        ])
-        .trace_with_payloads(true)
-        .build_or_panic();
+    let mut traced = model().trace_with_payloads(true).build_or_panic();
     traced.run();
 
     // Tracing never alters simulation counts or final tick.
@@ -1801,36 +1778,19 @@ fn structured_trace_records_events_exports_jsonl_and_perfetto_without_perturbing
     );
 
     let trace = traced.trace().unwrap_or_else(|| panic!("expected trace"));
-    assert!(
-        trace
-            .events()
-            .iter()
-            .any(|e| matches!(e.kind, TraceEventKind::MessageSent { .. }))
-    );
-    assert!(
-        trace
-            .events()
-            .iter()
-            .any(|e| matches!(e.kind, TraceEventKind::MessageDelivered { .. }))
-    );
-    assert!(
-        trace
-            .events()
-            .iter()
-            .any(|e| matches!(e.kind, TraceEventKind::MessageConsumed { .. }))
-    );
-    assert!(
-        trace
-            .events()
-            .iter()
-            .any(|e| matches!(e.kind, TraceEventKind::AgentSlept { .. }))
-    );
-    assert!(
-        trace
-            .events()
-            .iter()
-            .any(|e| matches!(e.kind, TraceEventKind::AgentWoke))
-    );
+    let kinds: [fn(&TraceEventKind) -> bool; 5] = [
+        |kind| matches!(kind, TraceEventKind::MessageSent { .. }),
+        |kind| matches!(kind, TraceEventKind::MessageDelivered { .. }),
+        |kind| matches!(kind, TraceEventKind::MessageConsumed { .. }),
+        |kind| matches!(kind, TraceEventKind::AgentSlept { .. }),
+        |kind| matches!(kind, TraceEventKind::AgentWoke),
+    ];
+    for (index, kind) in kinds.into_iter().enumerate() {
+        assert!(
+            trace.events().iter().any(|event| kind(&event.kind)),
+            "event kind {index} missing"
+        );
+    }
 
     let jsonl = trace.to_jsonl();
     assert_eq!(trace.len(), jsonl.lines().count());
@@ -1840,12 +1800,7 @@ fn structured_trace_records_events_exports_jsonl_and_perfetto_without_perturbing
     assert!(perfetto.contains(r#""name":"queue_depth""#));
 
     // Dynamic tracing after run_until captures only events in the enabled window.
-    let mut windowed = Simulation::<()>::builder(Halt::AtTime(10))
-        .agents([
-            periodic_producer("producer", 2, "consumer"),
-            periodic_consumer("consumer", 3),
-        ])
-        .build_or_panic();
+    let mut windowed = model().build_or_panic();
     windowed.run_until(6);
     assert!(windowed.trace().is_none());
     windowed.enable_trace();
@@ -1873,6 +1828,19 @@ impl Agent<()> for DecisionAgent {
             ctx.yield_control("choose_mode");
         }
     }
+}
+
+/// Sets the gain of the `DecisionAgent` named "actor".
+fn set_gain(simulation: &mut Simulation, gain: f64) {
+    simulation
+        .find_by_name_mut("actor")
+        .and_then(|actor| actor.downcast_mut::<DecisionAgent>())
+        .unwrap_or_else(|| panic!("actor must exist with the expected type"))
+        .mode_gain = gain;
+}
+
+fn total_reward(simulation: &Simulation) -> f64 {
+    agent_as::<DecisionAgent, _>(simulation, "actor").total_reward
 }
 
 #[test]
@@ -1912,20 +1880,8 @@ fn yield_control_and_counterfactual_branch_replications_support_external_plannin
     // Single-seed deterministic branch rollout from the yielded snapshot.
     let single = sim.rollout_branches(
         &[1.0_f64, 4.0_f64],
-        |branch, &gain| {
-            if let Some(actor) = branch
-                .find_by_name_mut("actor")
-                .and_then(|a| a.downcast_mut::<DecisionAgent>())
-            {
-                actor.mode_gain = gain;
-            }
-        },
-        |branch| {
-            branch
-                .find_by_name("actor")
-                .and_then(|a| a.downcast_ref::<DecisionAgent>())
-                .map_or(0.0, |a| a.total_reward)
-        },
+        |branch, &gain| set_gain(branch, gain),
+        total_reward,
     );
     assert!(single[1] > single[0]);
 
@@ -1935,22 +1891,8 @@ fn yield_control_and_counterfactual_branch_replications_support_external_plannin
         MasterSeed::from_u64(999),
         FixedReplications::new(16, 1),
         &[1.0_f64, 4.0_f64],
-        |branch, &gain| {
-            if let Some(actor) = branch
-                .find_by_name_mut("actor")
-                .and_then(|a| a.downcast_mut::<DecisionAgent>())
-            {
-                actor.mode_gain = gain;
-            }
-        },
-        |branch| {
-            Ok::<f64, ()>(
-                branch
-                    .find_by_name("actor")
-                    .and_then(|a| a.downcast_ref::<DecisionAgent>())
-                    .map_or(0.0, |a| a.total_reward),
-            )
-        },
+        |branch, &gain| set_gain(branch, gain),
+        |branch| Ok::<f64, ()>(total_reward(branch)),
     )
     .unwrap_or_else(|error| panic!("{error}"));
 
@@ -1969,12 +1911,7 @@ fn yield_control_and_counterfactual_branch_replications_support_external_plannin
     assert!((paired.difference().mean() - 42.0).abs() < 1e-12);
 
     // Commit winning action and resume the original simulation to completion.
-    if let Some(actor) = sim
-        .find_by_name_mut("actor")
-        .and_then(|a| a.downcast_mut::<DecisionAgent>())
-    {
-        actor.mode_gain = 4.0;
-    }
+    set_gain(&mut sim, 4.0);
     assert_eq!(RunOutcome::Halted, sim.run_until_yield(None));
     assert_eq!(SimulationMode::Completed, sim.mode());
     assert_eq!(None, sim.yield_tag());
