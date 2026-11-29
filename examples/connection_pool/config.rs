@@ -275,33 +275,29 @@ fn apply_flag(
             cfg.spec.workload.burst_end_ms = 3_800;
         }
         "--scenario" => cfg.scenario = parse_scenario(&next_arg(flag, iter)?)?,
-        "--reps" => cfg.reps = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--seed" => cfg.seed = parse_val(flag, &next_arg(flag, iter)?)?,
+        "--reps" => cfg.reps = parse_next(flag, iter)?,
+        "--seed" => cfg.seed = parse_next(flag, iter)?,
         "--export-data" => cfg.export_dir = Some(PathBuf::from(next_arg(flag, iter)?)),
-        "--db-cores" => cfg.spec.hardware.db_cores = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--usl-sigma" => cfg.spec.hardware.usl_sigma = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--usl-kappa" => cfg.spec.hardware.usl_kappa = parse_val(flag, &next_arg(flag, iter)?)?,
+        "--db-cores" => cfg.spec.hardware.db_cores = parse_next(flag, iter)?,
+        "--usl-sigma" => cfg.spec.hardware.usl_sigma = parse_next(flag, iter)?,
+        "--usl-kappa" => cfg.spec.hardware.usl_kappa = parse_next(flag, iter)?,
         "--statement-timeout-ms" => {
-            let v: u64 = parse_val(flag, &next_arg(flag, iter)?)?;
+            let v: u64 = parse_next(flag, iter)?;
             cfg.spec.hardware.statement_timeout_ms = (v > 0).then_some(v);
         }
-        "--rps" => cfg.spec.workload.rps = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--burst-mult" => cfg.spec.workload.burst_mult = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--fast-ms" => cfg.spec.workload.fast_ms = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--slow-ms" => cfg.spec.workload.slow_ms = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--slow-frac" => cfg.spec.workload.slow_frac = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--rpc-hold-frac" => {
-            cfg.spec.workload.rpc_hold_frac = parse_val(flag, &next_arg(flag, iter)?)?;
-        }
-        "--rpc-ms" => cfg.spec.workload.rpc_ms = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--nested-frac" => cfg.spec.workload.nested_frac = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--app-workers" => cfg.spec.pool.app_workers = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--pool-size" => cfg.spec.pool.pool_size = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--acquire-timeout-ms" => {
-            cfg.spec.pool.acquire_timeout_ms = parse_val(flag, &next_arg(flag, iter)?)?;
-        }
-        "--horizon-ms" => cfg.spec.workload.horizon_ms = parse_val(flag, &next_arg(flag, iter)?)?,
-        "--warmup-ms" => cfg.spec.workload.warmup_ms = parse_val(flag, &next_arg(flag, iter)?)?,
+        "--rps" => cfg.spec.workload.rps = parse_next(flag, iter)?,
+        "--burst-mult" => cfg.spec.workload.burst_mult = parse_next(flag, iter)?,
+        "--fast-ms" => cfg.spec.workload.fast_ms = parse_next(flag, iter)?,
+        "--slow-ms" => cfg.spec.workload.slow_ms = parse_next(flag, iter)?,
+        "--slow-frac" => cfg.spec.workload.slow_frac = parse_next(flag, iter)?,
+        "--rpc-hold-frac" => cfg.spec.workload.rpc_hold_frac = parse_next(flag, iter)?,
+        "--rpc-ms" => cfg.spec.workload.rpc_ms = parse_next(flag, iter)?,
+        "--nested-frac" => cfg.spec.workload.nested_frac = parse_next(flag, iter)?,
+        "--app-workers" => cfg.spec.pool.app_workers = parse_next(flag, iter)?,
+        "--pool-size" => cfg.spec.pool.pool_size = parse_next(flag, iter)?,
+        "--acquire-timeout-ms" => cfg.spec.pool.acquire_timeout_ms = parse_next(flag, iter)?,
+        "--horizon-ms" => cfg.spec.workload.horizon_ms = parse_next(flag, iter)?,
+        "--warmup-ms" => cfg.spec.workload.warmup_ms = parse_next(flag, iter)?,
         other => {
             return Err(CliError(format!(
                 "unknown argument `{other}` (run with --help for usage)"
@@ -317,11 +313,15 @@ fn next_arg(flag: &str, iter: &mut impl Iterator<Item = String>) -> Result<Strin
         .ok_or_else(|| CliError(format!("missing value for `{flag}`")))
 }
 
-/// Parses a typed numeric value for `flag`.
-fn parse_val<T: std::str::FromStr>(flag: &str, raw: &str) -> Result<T, CliError>
+/// Consumes the value following `flag` and parses it as `T`.
+fn parse_next<T: std::str::FromStr>(
+    flag: &str,
+    iter: &mut impl Iterator<Item = String>,
+) -> Result<T, CliError>
 where
     T::Err: fmt::Display,
 {
+    let raw = next_arg(flag, iter)?;
     raw.parse::<T>()
         .map_err(|err| CliError(format!("invalid value `{raw}` for `{flag}`: {err}")))
 }
@@ -341,53 +341,55 @@ fn parse_scenario(raw: &str) -> Result<Scenario, CliError> {
     }
 }
 
+/// Fails with `message` when `invalid` holds.
+fn reject(invalid: bool, message: &str) -> Result<(), CliError> {
+    if invalid {
+        Err(CliError(message.to_owned()))
+    } else {
+        Ok(())
+    }
+}
+
 /// Validates physical and numeric constraints on `cfg`.
 fn validate_config(cfg: &CliConfig) -> Result<(), CliError> {
     let w = &cfg.spec.workload;
     let h = &cfg.spec.hardware;
     let p = &cfg.spec.pool;
-    if cfg.reps == 0 {
-        return Err(CliError("--reps must be >= 1".to_owned()));
-    }
-    if h.db_cores == 0 {
-        return Err(CliError("--db-cores must be >= 1".to_owned()));
-    }
-    if !h.usl_sigma.is_finite() || h.usl_sigma < 0.0 {
-        return Err(CliError("--usl-sigma must be finite and >= 0".to_owned()));
-    }
-    if !h.usl_kappa.is_finite() || h.usl_kappa < 0.0 {
-        return Err(CliError("--usl-kappa must be finite and >= 0".to_owned()));
-    }
-    if w.horizon_ms <= w.warmup_ms {
-        return Err(CliError(
-            "--horizon-ms must be strictly greater than --warmup-ms".to_owned(),
-        ));
-    }
-    if !w.rps.is_finite() || w.rps <= 0.0 {
-        return Err(CliError("--rps must be finite and > 0".to_owned()));
-    }
-    if !w.burst_mult.is_finite() || w.burst_mult < 1.0 {
-        return Err(CliError(
-            "--burst-mult must be finite and >= 1.0".to_owned(),
-        ));
-    }
+    reject(cfg.reps == 0, "--reps must be >= 1")?;
+    reject(h.db_cores == 0, "--db-cores must be >= 1")?;
+    reject(
+        !h.usl_sigma.is_finite() || h.usl_sigma < 0.0,
+        "--usl-sigma must be finite and >= 0",
+    )?;
+    reject(
+        !h.usl_kappa.is_finite() || h.usl_kappa < 0.0,
+        "--usl-kappa must be finite and >= 0",
+    )?;
+    reject(
+        w.horizon_ms <= w.warmup_ms,
+        "--horizon-ms must be strictly greater than --warmup-ms",
+    )?;
+    reject(
+        !w.rps.is_finite() || w.rps <= 0.0,
+        "--rps must be finite and > 0",
+    )?;
+    reject(
+        !w.burst_mult.is_finite() || w.burst_mult < 1.0,
+        "--burst-mult must be finite and >= 1.0",
+    )?;
     let total_frac = w.slow_frac + w.rpc_hold_frac + w.nested_frac;
-    if w.slow_frac < 0.0
-        || w.rpc_hold_frac < 0.0
-        || w.nested_frac < 0.0
-        || !total_frac.is_finite()
-        || total_frac > 1.0
-    {
-        return Err(CliError(
-            "slow_frac + rpc_hold_frac + nested_frac must be in [0, 1]".to_owned(),
-        ));
-    }
-    if p.app_workers == 0 || p.pool_size == 0 || p.acquire_timeout_ms == 0 {
-        return Err(CliError(
-            "--app-workers, --pool-size, and --acquire-timeout-ms must be >= 1".to_owned(),
-        ));
-    }
-    Ok(())
+    reject(
+        w.slow_frac < 0.0
+            || w.rpc_hold_frac < 0.0
+            || w.nested_frac < 0.0
+            || !total_frac.is_finite()
+            || total_frac > 1.0,
+        "slow_frac + rpc_hold_frac + nested_frac must be in [0, 1]",
+    )?;
+    reject(
+        p.app_workers == 0 || p.pool_size == 0 || p.acquire_timeout_ms == 0,
+        "--app-workers, --pool-size, and --acquire-timeout-ms must be >= 1",
+    )
 }
 
 /// Prints CLI usage instructions.
