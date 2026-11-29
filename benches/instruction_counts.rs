@@ -47,83 +47,32 @@ struct Workload {
     run: fn() -> Fingerprint,
 }
 
+/// Builds a table entry; `iterations` sizes each measurement.
+const fn workload(name: &'static str, iterations: u32, run: fn() -> Fingerprint) -> Workload {
+    Workload {
+        name,
+        iterations,
+        run,
+    }
+}
+
 const WORKLOADS: &[Workload] = &[
-    Workload {
-        name: "sim/periodic_10k",
-        iterations: 2,
-        run: sim_periodic,
-    },
-    Workload {
-        name: "sim/queue_metrics_10k",
-        iterations: 2,
-        run: sim_queue_metrics,
-    },
-    Workload {
-        name: "sim/fan_in_64",
-        iterations: 1,
-        run: sim_fan_in,
-    },
-    Workload {
-        name: "sim/sparse_512",
-        iterations: 1,
-        run: sim_sparse,
-    },
-    Workload {
-        name: "sim/sparse_512_scheduled",
-        iterations: 1,
-        run: sim_sparse_scheduled,
-    },
-    Workload {
-        name: "sim/relay_ring_16",
-        iterations: 1,
-        run: sim_relay_ring,
-    },
-    Workload {
-        name: "exp/search_sim_1000",
-        iterations: 1,
-        run: exp_search_sim,
-    },
-    Workload {
-        name: "exp/run_serial_4096",
-        iterations: 1,
-        run: exp_run_serial,
-    },
+    workload("sim/periodic_10k", 2, sim_periodic),
+    workload("sim/queue_metrics_10k", 2, sim_queue_metrics),
+    workload("sim/fan_in_64", 1, sim_fan_in),
+    workload("sim/sparse_512", 1, sim_sparse),
+    workload("sim/sparse_512_scheduled", 1, sim_sparse_scheduled),
+    workload("sim/relay_ring_16", 1, sim_relay_ring),
+    workload("exp/search_sim_1000", 1, exp_search_sim),
+    workload("exp/run_serial_4096", 1, exp_run_serial),
     #[cfg(feature = "parallel")]
-    Workload {
-        name: "exp/run_parallel_4096",
-        iterations: 1,
-        run: exp_run_parallel,
-    },
-    Workload {
-        name: "exp/sample_bounded_512x8",
-        iterations: 2,
-        run: exp_sample_bounded,
-    },
-    Workload {
-        name: "exp/random_search_4096",
-        iterations: 1,
-        run: exp_random_search,
-    },
-    Workload {
-        name: "exp/cem_generation_24",
-        iterations: 1_600,
-        run: exp_cem_generation::<24>,
-    },
-    Workload {
-        name: "exp/cem_generation_512",
-        iterations: 80,
-        run: exp_cem_generation::<512>,
-    },
-    Workload {
-        name: "exp/cem_search_480",
-        iterations: 80,
-        run: exp_cem_search,
-    },
-    Workload {
-        name: "exp/annealing_480",
-        iterations: 80,
-        run: exp_annealing,
-    },
+    workload("exp/run_parallel_4096", 1, exp_run_parallel),
+    workload("exp/sample_bounded_512x8", 2, exp_sample_bounded),
+    workload("exp/random_search_4096", 1, exp_random_search),
+    workload("exp/cem_generation_24", 1_600, exp_cem_generation::<24>),
+    workload("exp/cem_generation_512", 80, exp_cem_generation::<512>),
+    workload("exp/cem_search_480", 80, exp_cem_search),
+    workload("exp/annealing_480", 80, exp_annealing),
 ];
 
 /// Order-sensitive 64-bit digest of workload outputs.
@@ -145,6 +94,12 @@ impl Fingerprint {
 
     const fn mix_f64(self, value: f64) -> Self {
         self.mix(value.to_bits())
+    }
+
+    fn mix_f64s<'a>(self, values: impl IntoIterator<Item = &'a f64>) -> Self {
+        values
+            .into_iter()
+            .fold(self, |fingerprint, &value| fingerprint.mix_f64(value))
     }
 
     fn mix_len(self, value: usize) -> Self {
@@ -204,24 +159,21 @@ fn measure(workload: &Workload) -> (Fingerprint, Sample) {
         fingerprint = fingerprint.mix(black_box((workload.run)()).0);
     }
     let nanos = start.elapsed().as_nanos();
-    let after = counters();
     let delta =
         before
-            .zip(after)
+            .zip(counters())
             .map(|((instructions, cycles), (end_instructions, end_cycles))| {
                 (
                     end_instructions.saturating_sub(instructions),
                     end_cycles.saturating_sub(cycles),
                 )
             });
-    (
-        fingerprint,
-        Sample {
-            instructions: delta.map(|(instructions, _)| instructions),
-            cycles: delta.map(|(_, cycles)| cycles),
-            nanos,
-        },
-    )
+    let sample = Sample {
+        instructions: delta.map(|(instructions, _)| instructions),
+        cycles: delta.map(|(_, cycles)| cycles),
+        nanos,
+    };
+    (fingerprint, sample)
 }
 
 struct Options {
@@ -264,46 +216,42 @@ impl Options {
     }
 }
 
-/// Returns the lower median, which is an observed value.
-fn median<T: Copy + Ord>(values: &mut [T]) -> Option<T> {
+/// Returns the minimum and the lower median, both observed values.
+fn min_and_median<T: Copy + Ord>(mut values: Vec<T>) -> (Option<T>, Option<T>) {
     values.sort_unstable();
-    values
-        .get(values.len().saturating_sub(1).div_euclid(2))
-        .copied()
+    let median = values.get(values.len().saturating_sub(1).div_euclid(2));
+    (values.first().copied(), median.copied())
 }
 
 fn report(options: &Options, workload: &Workload, fingerprint: Fingerprint, samples: &[Sample]) {
-    let mut instructions: Vec<u64> = samples.iter().filter_map(|s| s.instructions).collect();
-    let mut cycles: Vec<u64> = samples.iter().filter_map(|s| s.cycles).collect();
-    let mut nanos: Vec<u128> = samples.iter().map(|s| s.nanos).collect();
-    let instructions_min = instructions.iter().min().copied();
-    let cycles_min = cycles.iter().min().copied();
-    let nanos_min = nanos.iter().min().copied().unwrap_or(0);
-    let instructions_median = median(&mut instructions);
-    let cycles_median = median(&mut cycles);
-    let nanos_median = median(&mut nanos).unwrap_or(0);
-    let json = |value: Option<u64>| value.map_or_else(|| "null".to_string(), |v| v.to_string());
+    let (instructions_min, instructions_median) =
+        min_and_median(samples.iter().filter_map(|s| s.instructions).collect());
+    let (cycles_min, cycles_median) =
+        min_and_median(samples.iter().filter_map(|s| s.cycles).collect());
+    let (nanos_min, nanos_median) = min_and_median(samples.iter().map(|s| s.nanos).collect());
+    let (nanos_min, nanos_median) = (nanos_min.unwrap_or(0), nanos_median.unwrap_or(0));
+    let missing = if options.json { "null" } else { "n/a" };
+    let show = |value: Option<u64>| value.map_or_else(|| missing.to_string(), |v| v.to_string());
     if options.json {
         println!(
             "{{\"workload\":\"{}\",\"iterations\":{},\"reps\":{},\"instructions_min\":{},\"instructions_median\":{},\"cycles_min\":{},\"cycles_median\":{},\"nanos_min\":{nanos_min},\"nanos_median\":{nanos_median},\"fingerprint\":\"{:016x}\"}}",
             workload.name,
             workload.iterations,
             samples.len(),
-            json(instructions_min),
-            json(instructions_median),
-            json(cycles_min),
-            json(cycles_median),
+            show(instructions_min),
+            show(instructions_median),
+            show(cycles_min),
+            show(cycles_median),
             fingerprint.0,
         );
     } else {
-        let count = |value: Option<u64>| value.map_or_else(|| "n/a".to_string(), |v| v.to_string());
         println!(
             "{:<26} x{:<4} instructions min {:>13} median {:>13}  cycles min {:>13}  ms min {:>8.3}  fingerprint {:016x}",
             workload.name,
             workload.iterations,
-            count(instructions_min),
-            count(instructions_median),
-            count(cycles_min),
+            show(instructions_min),
+            show(instructions_median),
+            show(cycles_min),
             nanos_min as f64 / 1e6,
             fingerprint.0,
         );
@@ -610,13 +558,12 @@ fn exp_sample_bounded() -> Fingerprint {
         (3.0, 3.5),
         (-2.0, -1.0),
     ];
-    sample_bounded(SEED, 512, &BOUNDS)
-        .expect("finite ordered bounds")
-        .iter()
-        .flatten()
-        .fold(Fingerprint::new(), |fingerprint, &value| {
-            fingerprint.mix_f64(value)
-        })
+    Fingerprint::new().mix_f64s(
+        sample_bounded(SEED, 512, &BOUNDS)
+            .expect("finite ordered bounds")
+            .iter()
+            .flatten(),
+    )
 }
 
 /// Strategy overhead only: ask in batches and tell precomputed summaries.
@@ -662,13 +609,12 @@ fn exp_random_search() -> Fingerprint {
 
 fn optimizer_state(optimizer: &CrossEntropyOptimizer<DIMENSIONS>) -> Fingerprint {
     let best = optimizer.best().map_or(f64::NAN, |sample| sample.score);
-    optimizer
-        .mean()
-        .iter()
-        .chain(optimizer.standard_deviation())
-        .fold(Fingerprint::new().mix_f64(best), |fingerprint, &value| {
-            fingerprint.mix_f64(value)
-        })
+    Fingerprint::new().mix_f64(best).mix_f64s(
+        optimizer
+            .mean()
+            .iter()
+            .chain(optimizer.standard_deviation()),
+    )
 }
 
 /// One ask/evaluate/tell generation of a compile-time population size.
@@ -683,10 +629,5 @@ fn exp_cem_search() -> Fingerprint {
 
 /// Simulated annealing over the CEM objective at the same evaluation budget.
 fn exp_annealing() -> Fingerprint {
-    cem::annealing_search()
-        .expect("finite objective")
-        .iter()
-        .fold(Fingerprint::new(), |fingerprint, &value| {
-            fingerprint.mix_f64(value)
-        })
+    Fingerprint::new().mix_f64s(&cem::annealing_search().expect("finite objective"))
 }
