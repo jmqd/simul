@@ -54,12 +54,9 @@ impl<M> Message<M> {
         destination: Option<AgentId>,
         payload: M,
     ) -> Self {
-        Self {
-            queued_time: time,
-            completed_time: None,
-            source: Some(source),
-            destination,
-            payload,
-        }
+        let mut message = Self::new(time, payload);
+        message.source = Some(source);
+        message.destination = destination;
+        message
     }
 }
