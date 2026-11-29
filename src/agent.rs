@@ -567,7 +567,7 @@ impl AgentStreamCache {
 }
 
 /// One occupied or vacant slot in [`NameIndex`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct NameSlot {
     /// Start byte offset in [`NameIndex::names`].
     start: u32,
@@ -605,46 +605,22 @@ impl NameIndex {
             .saturating_mul(2)
             .next_power_of_two()
             .max(16);
-        let mask = capacity - 1;
         let mut names = Vec::with_capacity(total_bytes);
-        let mut slots = vec![
-            NameSlot {
-                start: 0,
-                len: 0,
-                tag: 0,
-                id: None,
-            };
-            capacity
-        ]
-        .into_boxed_slice();
+        let mut slots = vec![NameSlot::default(); capacity].into_boxed_slice();
 
         for (handle, initializer) in initializers.iter().enumerate() {
             let name = initializer.options.name.as_str();
-            let bytes = name.as_bytes();
-            let hash = Self::hash_bytes(bytes);
-            let tag = Self::hash_tag(hash);
-            let len_u32 = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-            let mut idx = Self::slot_index(hash, mask);
-            loop {
-                let slot = slots[idx];
-                if slot.id.is_none() {
-                    let start = u32::try_from(names.len()).unwrap_or(u32::MAX);
-                    names.extend_from_slice(bytes);
+            match Self::probe(&names, &slots, name.as_bytes()) {
+                Ok(_) => return Err(SimulationError::DuplicateAgentName(name.to_string())),
+                Err((idx, tag)) => {
                     slots[idx] = NameSlot {
-                        start,
-                        len: len_u32,
+                        start: u32::try_from(names.len()).unwrap_or(u32::MAX),
+                        len: u32::try_from(name.len()).unwrap_or(u32::MAX),
                         tag,
                         id: Some(AgentId::from_handle(handle)),
                     };
-                    break;
+                    names.extend_from_slice(name.as_bytes());
                 }
-                if slot.tag == tag && slot.len == len_u32 {
-                    let start = slot.start as usize;
-                    if &names[start..start + bytes.len()] == bytes {
-                        return Err(SimulationError::DuplicateAgentName(name.to_string()));
-                    }
-                }
-                idx = (idx + 1) & mask;
             }
         }
 
@@ -657,44 +633,38 @@ impl NameIndex {
     /// Resolves `name` to its [`AgentId`], if present.
     #[inline]
     pub(crate) fn get(&self, name: &str) -> Option<AgentId> {
-        let slots = &*self.slots;
-        let mask = slots.len().checked_sub(1)?;
-        let bytes = name.as_bytes();
-        let len_u32 = u32::try_from(bytes.len()).ok()?;
-        let hash = Self::hash_bytes(bytes);
-        let tag = Self::hash_tag(hash);
-        let mut idx = Self::slot_index(hash, mask);
+        Self::probe(&self.names, &self.slots, name.as_bytes()).ok()
+    }
+
+    /// Linearly probes `slots` from the home slot of `bytes`, returning the
+    /// matching identity, or the first vacant slot and the key's tag.
+    #[allow(
+        clippy::inline_always,
+        reason = "keeps lookup codegen equal to a hand-inlined probe"
+    )]
+    #[inline(always)]
+    fn probe(names: &[u8], slots: &[NameSlot], bytes: &[u8]) -> Result<AgentId, (usize, u32)> {
+        let mask = slots.len() - 1;
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        let mut hasher = FxHasher::default();
+        hasher.write(bytes);
+        let hash = hasher.finish();
+        // The upper 32 bits reject most mismatches without comparing bytes.
+        let tag = u32::try_from(hash >> 32).unwrap_or(0);
+        let mut idx = usize::try_from(hash & (mask as u64)).unwrap_or(0);
         loop {
             let slot = slots[idx];
-            let id = slot.id?;
-            if slot.tag == tag && slot.len == len_u32 {
+            let Some(id) = slot.id else {
+                return Err((idx, tag));
+            };
+            if slot.tag == tag && slot.len == len {
                 let start = slot.start as usize;
-                if self.names.get(start..start + bytes.len()) == Some(bytes) {
-                    return Some(id);
+                if names.get(start..start + bytes.len()) == Some(bytes) {
+                    return Ok(id);
                 }
             }
             idx = (idx + 1) & mask;
         }
-    }
-
-    /// Computes a fast non-cryptographic 64-bit hash of `bytes`.
-    #[inline]
-    fn hash_bytes(bytes: &[u8]) -> u64 {
-        let mut hasher = FxHasher::default();
-        hasher.write(bytes);
-        hasher.finish()
-    }
-
-    /// Extracts the upper 32 bits of `hash` as a slot tag.
-    #[inline]
-    fn hash_tag(hash: u64) -> u32 {
-        u32::try_from(hash >> 32).unwrap_or(0)
-    }
-
-    /// Maps `hash` into `0..=mask` without truncating casts.
-    #[inline]
-    fn slot_index(hash: u64, mask: usize) -> usize {
-        usize::try_from(hash & (mask as u64)).unwrap_or(0)
     }
 }
 
