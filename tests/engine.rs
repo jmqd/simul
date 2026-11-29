@@ -19,6 +19,10 @@ impl<M> BuildOrPanic<M> for SimulationBuilder<M> {
     }
 }
 
+fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| panic!("{error}"))
+}
+
 fn proactive_agent_boxed<M>(name: &str, agent: Box<dyn Agent<M>>) -> AgentInitializer<M> {
     AgentInitializer {
         agent,
@@ -316,10 +320,7 @@ struct Drawer(Arc<std::sync::Mutex<Vec<u64>>>);
 impl Agent for Drawer {
     fn on_tick(&mut self, ctx: &mut AgentContext) {
         let draws = [ctx.rng().next_u64(), ctx.rng().next_u64()];
-        self.0
-            .lock()
-            .unwrap_or_else(|error| panic!("{error}"))
-            .extend(draws);
+        locked(&self.0).extend(draws);
     }
 }
 
@@ -336,8 +337,7 @@ fn draws(seed: u64, name: &str, before: usize, after: usize) -> Vec<u64> {
         .seed(simul::experiment::MasterSeed::from_u64(seed))
         .build_or_panic();
     simulation.run();
-    let draws = drawer.0.lock().unwrap_or_else(|error| panic!("{error}"));
-    draws.clone()
+    locked(&drawer.0).clone()
 }
 
 #[test]
@@ -471,16 +471,10 @@ fn proactive_agents_handle_one_message_then_tick() {
     struct Logger(std::sync::Arc<std::sync::Mutex<Vec<(u64, &'static str)>>>);
     impl Agent for Logger {
         fn on_message(&mut self, ctx: &mut AgentContext, _: &Message) {
-            self.0
-                .lock()
-                .unwrap_or_else(|error| panic!("{error}"))
-                .push((ctx.time(), "message"));
+            locked(&self.0).push((ctx.time(), "message"));
         }
         fn on_tick(&mut self, ctx: &mut AgentContext) {
-            self.0
-                .lock()
-                .unwrap_or_else(|error| panic!("{error}"))
-                .push((ctx.time(), "tick"));
+            locked(&self.0).push((ctx.time(), "tick"));
         }
     }
     let log = Logger::default();
@@ -492,11 +486,7 @@ fn proactive_agents_handle_one_message_then_tick() {
         .build_or_panic();
     simulation.run();
 
-    let events = log
-        .0
-        .lock()
-        .unwrap_or_else(|error| panic!("{error}"))
-        .clone();
+    let events = locked(&log.0).clone();
     assert_eq!(
         vec![
             (0, "tick"),
@@ -757,10 +747,7 @@ struct ScheduledAgent(CallbackTrace);
 
 impl Agent<Stamp> for ScheduledAgent {
     fn on_tick(&mut self, ctx: &mut AgentContext<'_, Stamp>) {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| panic!("{error}"))
-            .push((ctx.time(), ctx.id().index()));
+        locked(&self.0).push((ctx.time(), ctx.id().index()));
         if ctx.id().index() == 0 {
             ctx.send("agent-65", (ctx.time(), 0));
             ctx.sleep_for(ctx.time() % 3);
@@ -770,10 +757,7 @@ impl Agent<Stamp> for ScheduledAgent {
     }
 
     fn on_message(&mut self, ctx: &mut AgentContext<'_, Stamp>, _: &Message<Stamp>) {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| panic!("{error}"))
-            .push((ctx.time(), ctx.id().index()));
+        locked(&self.0).push((ctx.time(), ctx.id().index()));
         if ctx.time() % 4 == 1 {
             ctx.set_processing_status(MessageProcessingStatus::InProgress);
         }
@@ -818,10 +802,8 @@ fn sparse_and_dense_scheduling_preserve_callbacks_and_message_state() {
     let (mut dense, dense_trace) = scheduling_scenario(true);
     sparse.run();
     dense.run();
-    let sparse_trace = sparse_trace
-        .lock()
-        .unwrap_or_else(|error| panic!("{error}"));
-    let dense_trace = dense_trace.lock().unwrap_or_else(|error| panic!("{error}"));
+    let sparse_trace = locked(&sparse_trace);
+    let dense_trace = locked(&dense_trace);
     assert_eq!(*dense_trace, *sparse_trace);
     drop(dense_trace);
     // A proactive agent with a message gets on_message, then on_tick.
@@ -938,12 +920,7 @@ fn quiet_ticks_check_halt_before_waking_and_rebuild_state_on_resume() {
     .build_or_panic();
     simulation.run();
     assert_eq!(5, simulation.time());
-    assert!(
-        trace
-            .lock()
-            .unwrap_or_else(|error| panic!("{error}"))
-            .is_empty()
-    );
+    assert!(locked(&trace).is_empty());
     let agent = simulation
         .find_by_name_mut("agent-65")
         .unwrap_or_else(|| panic!("missing agent"));
@@ -952,10 +929,7 @@ fn quiet_ticks_check_halt_before_waking_and_rebuild_state_on_resume() {
     simulation.run();
     // Tick 5 retries the original message; tick 7 completes it.
     assert_eq!(8, simulation.time());
-    assert_eq!(
-        vec![(5, 65), (7, 65)],
-        *trace.lock().unwrap_or_else(|error| panic!("{error}"))
-    );
+    assert_eq!(vec![(5, 65), (7, 65)], *locked(&trace));
     assert_eq!(
         Some(7),
         simulation
@@ -978,12 +952,7 @@ fn all_sleeping_agents_still_check_halt_between_wakeups() {
         .build_or_panic();
     simulation.run();
     assert_eq!(3, simulation.time());
-    assert!(
-        trace
-            .lock()
-            .unwrap_or_else(|error| panic!("{error}"))
-            .is_empty()
-    );
+    assert!(locked(&trace).is_empty());
 }
 
 #[test]
