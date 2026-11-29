@@ -457,6 +457,20 @@ fn metrics(simulation: &Simulation<Payload>) -> Vec<(Vec<QueueDepthChange>, Disc
         .collect()
 }
 
+/// Asserts two cases end in the same observable state, optionally with the
+/// same message histories, and with the same metrics.
+fn assert_same_run(left: &Case, right: &Case, include_history: bool, context: fmt::Arguments<'_>) {
+    assert!(
+        same_simulation(&left.simulation, &right.simulation, include_history),
+        "{context}: state differs"
+    );
+    assert_eq!(
+        metrics(&left.simulation),
+        metrics(&right.simulation),
+        "{context}: metrics differ"
+    );
+}
+
 /// Halt-check times and the `(time, handle)` of every `Chaos` callback, in order.
 type Trace = (Vec<DiscreteTime>, Vec<(DiscreteTime, usize)>);
 
@@ -530,25 +544,20 @@ fn skipping_quiet_ticks_matches_running_every_tick() {
     let mut quiet_ticks = 0;
     for seed in 0..CASES {
         let queue_metric = seed % 2 == 0;
-        let mut every_tick = build_case(
-            seed,
-            Size::Any,
-            queue_metric,
-            false,
-            true,
-            HaltStyle::Predicate,
-            History::Recorded,
-        );
+        let case = |style| {
+            build_case(
+                seed,
+                Size::Any,
+                queue_metric,
+                false,
+                true,
+                style,
+                History::Recorded,
+            )
+        };
+        let mut every_tick = case(HaltStyle::Predicate);
         let (_, every_tick_callbacks) = run(&mut every_tick);
-        let mut skipping = build_case(
-            seed,
-            Size::Any,
-            queue_metric,
-            false,
-            true,
-            HaltStyle::AtTime,
-            History::Recorded,
-        );
+        let mut skipping = case(HaltStyle::AtTime);
         let (_, skipping_callbacks) = run(&mut skipping);
         assert_eq!(
             every_tick_callbacks, skipping_callbacks,
@@ -559,15 +568,7 @@ fn skipping_quiet_ticks_matches_running_every_tick() {
             skipping.simulation.time(),
             "seed {seed}"
         );
-        assert!(
-            same_simulation(&every_tick.simulation, &skipping.simulation, true),
-            "seed {seed}: state differs"
-        );
-        assert_eq!(
-            metrics(&every_tick.simulation),
-            metrics(&skipping.simulation),
-            "seed {seed}"
-        );
+        assert_same_run(&every_tick, &skipping, true, format_args!("seed {seed}"));
         let mut active: Vec<_> = every_tick_callbacks.iter().map(|&(time, _)| time).collect();
         active.dedup();
         quiet_ticks += (every_tick.simulation.time() - every_tick.start)
@@ -597,15 +598,7 @@ fn recording_message_history_does_not_change_the_run() {
         let mut recorded = case(History::Recorded);
         let mut off = case(History::Off);
         assert_eq!(run(&mut recorded), run(&mut off), "seed {seed}: trace");
-        assert!(
-            same_simulation(&recorded.simulation, &off.simulation, false),
-            "seed {seed}: state differs"
-        );
-        assert_eq!(
-            metrics(&recorded.simulation),
-            metrics(&off.simulation),
-            "seed {seed}"
-        );
+        assert_same_run(&recorded, &off, false, format_args!("seed {seed}"));
     }
 }
 
@@ -623,15 +616,7 @@ fn running_a_clone_matches_running_the_original() {
         let original_calls = run(&mut original);
         let copy_calls = run(&mut copy);
         assert_eq!(original_calls, copy_calls, "seed {seed}");
-        assert!(
-            same_simulation(&original.simulation, &copy.simulation, true),
-            "seed {seed}"
-        );
-        assert_eq!(
-            metrics(&original.simulation),
-            metrics(&copy.simulation),
-            "seed {seed}"
-        );
+        assert_same_run(&original, &copy, true, format_args!("seed {seed}"));
 
         // Cloning a finished run and resuming both also agrees.
         let mut resumed_copy = Case {
@@ -644,14 +629,11 @@ fn running_a_clone_matches_running_the_original() {
         let original_calls = run(&mut original);
         let copy_calls = run(&mut resumed_copy);
         assert_eq!(original_calls, copy_calls, "seed {seed} resumed");
-        assert!(
-            same_simulation(&original.simulation, &resumed_copy.simulation, true),
-            "seed {seed} resumed"
-        );
-        assert_eq!(
-            metrics(&original.simulation),
-            metrics(&resumed_copy.simulation),
-            "seed {seed} resumed"
+        assert_same_run(
+            &original,
+            &resumed_copy,
+            true,
+            format_args!("seed {seed} resumed"),
         );
     }
 }
@@ -671,15 +653,7 @@ fn segmented_runs_match_one_run_without_interrupts() {
             pieces.halt_at = at;
             run(&mut pieces);
         }
-        assert!(
-            same_simulation(&whole.simulation, &pieces.simulation, true),
-            "seed {seed}"
-        );
-        assert_eq!(
-            metrics(&whole.simulation),
-            metrics(&pieces.simulation),
-            "seed {seed}"
-        );
+        assert_same_run(&whole, &pieces, true, format_args!("seed {seed}"));
     }
 }
 
@@ -734,15 +708,7 @@ fn pausing_with_run_until_matches_one_run() {
             "seed {seed}"
         );
         assert_eq!(whole_calls, pieces_calls, "seed {seed}: callbacks");
-        assert!(
-            same_simulation(&whole.simulation, &pieces.simulation, true),
-            "seed {seed}"
-        );
-        assert_eq!(
-            metrics(&whole.simulation),
-            metrics(&pieces.simulation),
-            "seed {seed}"
-        );
+        assert_same_run(&whole, &pieces, true, format_args!("seed {seed}"));
     }
 }
 
