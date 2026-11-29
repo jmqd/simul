@@ -714,6 +714,9 @@ fn validate_bounds(bounds: &[(f64, f64)]) -> Result<(), BoundsError> {
 
 /// Maps `fraction` in `[0, 1]` onto `[lower, upper]` without overflowing when
 /// `upper - lower` exceeds `f64::MAX`.
+//
+// Keep interpolation operations separate: contraction would change the frozen
+// deterministic proposal sequence.
 #[allow(clippy::suboptimal_flops)]
 fn scale_unit_to_bound(fraction: f64, lower: f64, upper: f64) -> f64 {
     let width = upper - lower;
@@ -737,10 +740,6 @@ fn scale_unit_to_bound(fraction: f64, lower: f64, upper: f64) -> f64 {
 /// # Panics
 ///
 /// Panics on capacity overflow when `budget` vectors cannot be allocated.
-//
-// Keep interpolation operations separate: contraction would change the frozen
-// deterministic proposal sequence.
-#[allow(clippy::suboptimal_flops)]
 pub fn sample_bounded(
     master_seed: MasterSeed,
     budget: usize,
@@ -749,14 +748,11 @@ pub fn sample_bounded(
     validate_bounds(bounds)?;
     let deriver = SeedDeriver::new(master_seed);
     let mut candidates = Vec::with_capacity(budget);
-    for token in 0..budget {
+    for token in (0_u64..).take(budget) {
         let mut candidate = Vec::with_capacity(bounds.len());
-        for (dimension, &(lower, upper)) in bounds.iter().enumerate() {
-            let token = u64::try_from(token).unwrap_or(u64::MAX);
-            let dimension = u64::try_from(dimension).unwrap_or(u64::MAX);
+        for (&(lower, upper), dimension) in bounds.iter().zip(0_u64..) {
             let mut rng = deriver.proposal_dimension_seed(token, dimension).rng();
-            let fraction = rng.uniform_f64();
-            candidate.push(scale_unit_to_bound(fraction, lower, upper));
+            candidate.push(scale_unit_to_bound(rng.uniform_f64(), lower, upper));
         }
         candidates.push(candidate);
     }
@@ -1246,10 +1242,8 @@ pub fn sample_sobol_scrambled(
     validate_sobol_bounds(bounds)?;
     let deriver = SeedDeriver::new(master_seed);
     let mut shifts = [0_u32; MAX_SOBOL_DIMENSIONS];
-    for (dim, slot) in shifts[..bounds.len()].iter_mut().enumerate() {
-        let mut rng = deriver
-            .proposal_dimension_seed(0, u64::try_from(dim).unwrap_or(u64::MAX))
-            .rng();
+    for (slot, dimension) in shifts[..bounds.len()].iter_mut().zip(0_u64..) {
+        let mut rng = deriver.proposal_dimension_seed(0, dimension).rng();
         *slot = rand::Rng::next_u32(&mut rng);
     }
     Ok(generate_sobol_validated(samples, bounds, shifts))
