@@ -295,23 +295,13 @@ impl Developer {
                 Some(BlockKind::Slack) => self.slack_ticks += 1,
                 None => {}
             }
-            ensure_self_tick(ctx);
-            return;
-        }
-
-        if self.context_switch_remaining > 0 {
+        } else if self.context_switch_remaining > 0 {
             self.context_switch_remaining -= 1;
             self.context_switch_ticks += 1;
-            ensure_self_tick(ctx);
-            return;
-        }
-
-        if self.process_review(ctx, peers) || self.process_coding(ctx, peers) {
-            ensure_self_tick(ctx);
-            return;
-        }
-
-        if !self.backlog.is_empty() {
+        } else if !self.process_review(ctx, peers)
+            && !self.process_coding(ctx, peers)
+            && !self.backlog.is_empty()
+        {
             self.decision_wait_ticks += 1;
         }
 
@@ -328,7 +318,6 @@ impl Developer {
         };
 
         if self.switch_to(WorkKind::Review) {
-            self.active_review = Some(review);
             return true;
         }
 
@@ -343,10 +332,8 @@ impl Developer {
                     ticket_id: review.ticket_id,
                 },
             );
-            self.active_review = None;
-        } else {
-            self.active_review = Some(review);
         }
+        self.active_review = (review.remaining_review > 0).then_some(review);
 
         true
     }
@@ -361,7 +348,6 @@ impl Developer {
         };
 
         if self.switch_to(WorkKind::Coding) {
-            self.active_coding = Some(ticket);
             return true;
         }
 
@@ -378,10 +364,8 @@ impl Developer {
                 },
             );
             self.review_requests += 1;
-            self.active_coding = None;
-        } else {
-            self.active_coding = Some(ticket);
         }
+        self.active_coding = (ticket.remaining_coding > 0).then_some(ticket);
 
         true
     }
@@ -414,16 +398,13 @@ impl Developer {
     }
 
     fn switch_to(&mut self, kind: WorkKind) -> bool {
-        if self.last_work_kind.is_some_and(|last| last != kind)
-            && self.params.context_switch_cost > 0
-        {
+        let switching = self.last_work_kind.is_some_and(|last| last != kind)
+            && self.params.context_switch_cost > 0;
+        if switching {
             self.context_switch_remaining = self.params.context_switch_cost;
-            self.last_work_kind = Some(kind);
-            return true;
         }
-
         self.last_work_kind = Some(kind);
-        false
+        switching
     }
 
     fn receive_decision(&mut self, ticket_id: u16) {
@@ -435,10 +416,8 @@ impl Developer {
             ticket.decision_received = true;
         }
 
-        if let Some(ticket) = self.active_coding.as_mut() {
-            if ticket.id == ticket_id {
-                ticket.decision_received = true;
-            }
+        if let Some(ticket) = self.active_coding.as_mut().filter(|t| t.id == ticket_id) {
+            ticket.decision_received = true;
         }
     }
 }
@@ -637,50 +616,35 @@ impl DecisionMaker {
     }
 
     fn on_tick(&mut self, ctx: &mut Ctx<'_>) {
-        let Some(devs) = cached_developers(&mut self.devs, ctx) else {
-            ensure_self_tick(ctx);
-            return;
-        };
-        self.pending.retain(|decision| {
-            if ctx.time() >= decision.due_at {
-                let idx = usize::from(decision.requester.min(DEVELOPER_COUNT - 1));
-                ctx.send_to(
-                    devs[idx],
-                    Payload::DecisionMade {
-                        ticket_id: decision.ticket_id,
-                    },
-                );
-                false
-            } else {
-                true
-            }
-        });
+        if let Some(devs) = cached_developers(&mut self.devs, ctx) {
+            self.pending.retain(|decision| {
+                let due = ctx.time() >= decision.due_at;
+                if due {
+                    let idx = usize::from(decision.requester.min(DEVELOPER_COUNT - 1));
+                    let ticket_id = decision.ticket_id;
+                    ctx.send_to(devs[idx], Payload::DecisionMade { ticket_id });
+                }
+                !due
+            });
+        }
         ensure_self_tick(ctx);
     }
 }
 
 impl Agent<Payload> for DecisionMaker {
     fn on_message(&mut self, ctx: &mut Ctx<'_>, msg: &Message<Payload>) {
-        match msg.payload {
-            Payload::Tick => self.on_tick(ctx),
-            Payload::DecisionRequest {
-                ticket_id,
-                requester,
-            } => self.pending.push(PendingDecision {
+        if let Payload::DecisionRequest {
+            ticket_id,
+            requester,
+        } = msg.payload
+        {
+            self.pending.push(PendingDecision {
                 ticket_id,
                 requester,
                 due_at: ctx.time().saturating_add(self.params.decision_latency),
-            }),
-            Payload::Work { .. }
-            | Payload::Meeting { .. }
-            | Payload::Slack { .. }
-            | Payload::DecisionMade { .. }
-            | Payload::ReviewRequest { .. }
-            | Payload::ReviewApproved { .. }
-            | Payload::CiRequest { .. }
-            | Payload::CiPassed { .. }
-            | Payload::CiFailed { .. }
-            | Payload::Merge { .. } => {}
+            });
+        } else if matches!(msg.payload, Payload::Tick) {
+            self.on_tick(ctx);
         }
         ensure_self_tick(ctx);
     }
@@ -712,6 +676,12 @@ impl ContinuousIntegration {
     }
 
     fn on_tick(&mut self, ctx: &mut Ctx<'_>) {
+        self.finish_due_job(ctx);
+        ensure_self_tick(ctx);
+    }
+
+    /// Reports the active job's result to its author once CI time has elapsed.
+    fn finish_due_job(&mut self, ctx: &mut Ctx<'_>) {
         if self.active.is_none() {
             self.active = self.queue.pop_front().map(|(ticket_id, author)| CiJob {
                 ticket_id,
@@ -721,41 +691,28 @@ impl ContinuousIntegration {
         }
 
         let Some(job) = self.active else {
-            ensure_self_tick(ctx);
             return;
         };
-
         if ctx.time() < job.started_at.saturating_add(self.params.ci_wait_time) {
-            ensure_self_tick(ctx);
             return;
         }
-
         let Some(devs) = cached_developers(&mut self.devs, ctx) else {
-            ensure_self_tick(ctx);
             return;
         };
-        let dev = devs[usize::from(job.author.min(DEVELOPER_COUNT - 1))];
 
-        if self.should_fail(job.ticket_id) {
-            self.failed_once.insert(job.ticket_id);
+        let ticket_id = job.ticket_id;
+        let payload = if self.should_fail(ticket_id) {
+            self.failed_once.insert(ticket_id);
             self.ci_failures += 1;
-            ctx.send_to(
-                dev,
-                Payload::CiFailed {
-                    ticket_id: job.ticket_id,
-                },
-            );
+            Payload::CiFailed { ticket_id }
         } else {
-            ctx.send_to(
-                dev,
-                Payload::CiPassed {
-                    ticket_id: job.ticket_id,
-                },
-            );
-        }
-
+            Payload::CiPassed { ticket_id }
+        };
+        ctx.send_to(
+            devs[usize::from(job.author.min(DEVELOPER_COUNT - 1))],
+            payload,
+        );
         self.active = None;
-        ensure_self_tick(ctx);
     }
 
     fn should_fail(&self, ticket_id: u16) -> bool {
@@ -766,21 +723,10 @@ impl ContinuousIntegration {
 
 impl Agent<Payload> for ContinuousIntegration {
     fn on_message(&mut self, ctx: &mut Ctx<'_>, msg: &Message<Payload>) {
-        match msg.payload {
-            Payload::Tick => self.on_tick(ctx),
-            Payload::CiRequest { ticket_id, author } => {
-                self.queue.push_back((ticket_id, author));
-            }
-            Payload::Work { .. }
-            | Payload::Meeting { .. }
-            | Payload::Slack { .. }
-            | Payload::DecisionRequest { .. }
-            | Payload::DecisionMade { .. }
-            | Payload::ReviewRequest { .. }
-            | Payload::ReviewApproved { .. }
-            | Payload::CiPassed { .. }
-            | Payload::CiFailed { .. }
-            | Payload::Merge { .. } => {}
+        if let Payload::CiRequest { ticket_id, author } = msg.payload {
+            self.queue.push_back((ticket_id, author));
+        } else if matches!(msg.payload, Payload::Tick) {
+            self.on_tick(ctx);
         }
         ensure_self_tick(ctx);
     }
