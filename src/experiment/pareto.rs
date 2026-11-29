@@ -652,6 +652,23 @@ pub fn select_pareto_frontier<C>(
 mod tests {
     use super::*;
 
+    /// Inserts a valid candidate, returning whether it joined the frontier.
+    fn insert<C>(
+        archive: &mut ParetoArchive<C>,
+        id: u64,
+        payload: C,
+        objectives: Vec<f64>,
+    ) -> bool {
+        archive
+            .insert(CandidateId::new(id), payload, objectives)
+            .expect("valid insert")
+    }
+
+    /// Creates an empty two-objective maximizing archive.
+    fn maximize_2d<C>() -> ParetoArchive<C> {
+        ParetoArchive::new(vec![ObjectiveDirection::Maximize; 2]).expect("2d")
+    }
+
     #[test]
     fn pareto_archive_tracks_frontier_crowding_and_2d_hypervolume() {
         let mut archive = ParetoArchive::new(vec![
@@ -659,27 +676,11 @@ mod tests {
             ObjectiveDirection::Maximize,
         ])
         .expect("valid");
-        assert!(
-            archive
-                .insert(CandidateId::new(1), "a", vec![1.0, 2.0])
-                .expect("a")
-        );
-        assert!(
-            archive
-                .insert(CandidateId::new(2), "b", vec![2.0, 4.0])
-                .expect("b")
-        );
-        assert!(
-            archive
-                .insert(CandidateId::new(3), "c", vec![4.0, 5.0])
-                .expect("c")
-        );
+        assert!(insert(&mut archive, 1, "a", vec![1.0, 2.0]));
+        assert!(insert(&mut archive, 2, "b", vec![2.0, 4.0]));
+        assert!(insert(&mut archive, 3, "c", vec![4.0, 5.0]));
         // Dominated by b (x=3 > 2, y=3 < 4).
-        assert!(
-            !archive
-                .insert(CandidateId::new(4), "d", vec![3.0, 3.0])
-                .expect("d")
-        );
+        assert!(!insert(&mut archive, 4, "d", vec![3.0, 3.0]));
         assert_eq!(3, archive.len());
 
         let crowding = archive.crowding_distances();
@@ -694,11 +695,7 @@ mod tests {
         assert!((hv - 15.0).abs() < 1e-12, "expected 15.0, got {hv}");
 
         // Inserting a strictly better point evicts dominated ones and increases hypervolume.
-        assert!(
-            archive
-                .insert(CandidateId::new(0), "super", vec![1.0, 4.5])
-                .expect("super")
-        );
+        assert!(insert(&mut archive, 0, "super", vec![1.0, 4.5]));
         let ids: Vec<u64> = archive
             .frontier()
             .iter()
@@ -728,11 +725,7 @@ mod tests {
             archive.insert(CandidateId::new(0), (), vec![f64::NAN]),
             Err(ParetoError::NonFiniteObjective { index: 0, .. })
         ));
-        assert!(
-            archive
-                .insert(CandidateId::new(0), (), vec![1.0])
-                .expect("ok")
-        );
+        assert!(insert(&mut archive, 0, (), vec![1.0]));
         assert_eq!(
             Err(ParetoError::DuplicateCandidate(CandidateId::new(0))),
             archive.insert(CandidateId::new(0), (), vec![2.0])
@@ -752,44 +745,19 @@ mod tests {
         ));
 
         // 2D exact ties, eviction of tied points, out-of-order CandidateIds, and equal-dx rounding.
-        let mut arch = ParetoArchive::new(vec![
-            ObjectiveDirection::Maximize,
-            ObjectiveDirection::Maximize,
-        ])
-        .expect("2d");
-        assert!(
-            arch.insert(CandidateId::new(5), "a", vec![1.0, 2.0])
-                .expect("a")
-        );
-        assert!(
-            arch.insert(CandidateId::new(2), "b", vec![1.0, 2.0])
-                .expect("b")
-        );
+        let mut arch = maximize_2d();
+        assert!(insert(&mut arch, 5, "a", vec![1.0, 2.0]));
+        assert!(insert(&mut arch, 2, "b", vec![1.0, 2.0]));
         assert_eq!(2, arch.len());
         // Strictly dominates both tied points (1.0, 2.0).
-        assert!(
-            arch.insert(CandidateId::new(4), "c", vec![1.0, 3.0])
-                .expect("c")
-        );
+        assert!(insert(&mut arch, 4, "c", vec![1.0, 3.0]));
         assert_eq!(1, arch.len());
         assert_eq!(CandidateId::new(4), arch.frontier()[0].candidate);
 
         // Two distinct x values that round to equal dx against a large negative reference.
-        let mut hv_arch = ParetoArchive::new(vec![
-            ObjectiveDirection::Maximize,
-            ObjectiveDirection::Maximize,
-        ])
-        .expect("2d");
-        assert!(
-            hv_arch
-                .insert(CandidateId::new(0), (), vec![2.0, 1.0])
-                .expect("p0")
-        );
-        assert!(
-            hv_arch
-                .insert(CandidateId::new(1), (), vec![1.0, 5.0])
-                .expect("p1")
-        );
+        let mut hv_arch = maximize_2d();
+        assert!(insert(&mut hv_arch, 0, (), vec![2.0, 1.0]));
+        assert!(insert(&mut hv_arch, 1, (), vec![1.0, 5.0]));
         // Reference -1e20 makes (2.0 - (-1e20)) == (1.0 - (-1e20)) == 1e20.
         let hv = hv_arch.hypervolume_2d([-1.0e20, 0.0]).expect("hv");
         assert_eq!((1.0e20_f64 * 5.0).to_bits(), hv.to_bits());
@@ -797,27 +765,16 @@ mod tests {
         // High-dimensional (10D, > stack key buffer) archive matches naive dominance.
         let dirs = vec![ObjectiveDirection::Maximize; 10];
         let mut hi = ParetoArchive::new(dirs).expect("10d");
-        assert!(
-            hi.insert(CandidateId::new(10), 10, vec![1.0; 10])
-                .expect("p10")
-        );
+        assert!(insert(&mut hi, 10, 10, vec![1.0; 10]));
         let mut better = vec![1.0; 10];
         better[9] = 2.0;
-        assert!(hi.insert(CandidateId::new(3), 3, better).expect("p3"));
+        assert!(insert(&mut hi, 3, 3, better));
         assert_eq!(1, hi.len());
         assert_eq!(CandidateId::new(3), hi.frontier()[0].candidate);
 
         // PartialEq and Debug remain identical across equivalent archives.
-        let mut arch2 = ParetoArchive::new(vec![
-            ObjectiveDirection::Maximize,
-            ObjectiveDirection::Maximize,
-        ])
-        .expect("2d");
-        assert!(
-            arch2
-                .insert(CandidateId::new(4), "c", vec![1.0, 3.0])
-                .expect("c")
-        );
+        let mut arch2 = maximize_2d();
+        assert!(insert(&mut arch2, 4, "c", vec![1.0, 3.0]));
         assert_eq!(arch, arch2);
         assert_eq!(format!("{arch:?}"), format!("{arch2:?}"));
     }
