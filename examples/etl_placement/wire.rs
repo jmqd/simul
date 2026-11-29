@@ -216,6 +216,13 @@ const fn http_code(kind: HttpKind) -> u64 {
     }
 }
 
+fn http_kind_from(code: u64) -> HttpKind {
+    usize::try_from(code)
+        .ok()
+        .and_then(|index| HTTP_KINDS.get(index).copied())
+        .unwrap_or_else(|| panic!("unknown HTTP kind {code}"))
+}
+
 /// Accumulates frames for one peer.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FrameWriter {
@@ -278,110 +285,78 @@ impl FrameWriter {
     }
 }
 
-/// Decodes a payload written by [`FrameWriter`].
-pub(crate) fn decode(payload: &[u8]) -> Vec<(ConnId, Unit)> {
-    let words: Vec<u64> = payload
-        .chunks_exact(8)
-        .map(|chunk| {
-            let mut word = [0_u8; 8];
-            word.copy_from_slice(chunk);
-            u64::from_le_bytes(word)
-        })
-        .collect();
-    let mut frames = Vec::new();
-    let mut rest = words.as_slice();
-    while let [conn, tag, tail @ ..] = rest {
-        let (unit, used) = match (*tag, tail) {
-            (0, [kind, one_way_us, ..]) => (
-                Unit::Syn {
-                    kind: kind_from(*kind),
-                    one_way_us: *one_way_us,
-                },
-                2,
-            ),
-            (1, _) => (Unit::Ping, 0),
-            (2, _) => (Unit::Pong, 0),
-            (3, _) => (Unit::Close, 0),
-            (4, _) => (Unit::Reset, 0),
-            (5, [consumed, ..]) => (
-                Unit::Credit {
-                    consumed: *consumed,
-                },
-                1,
-            ),
-            (6, [id, op, a, b, ..]) => (
-                Unit::Query {
-                    id: *id,
-                    op: op_from(*op),
-                    a: *a,
-                    b: *b,
-                },
-                4,
-            ),
-            (7, [id, value, ..]) => (
-                Unit::Reply {
-                    id: *id,
-                    value: *value,
-                },
-                2,
-            ),
-            (8, [table, rows, wire_bytes, commits, end_lsn, commit_tick, ..]) => (
-                Unit::Wal(WalChunk {
-                    table: *table,
-                    rows: *rows,
-                    wire_bytes: *wire_bytes,
-                    commits: *commits,
-                    end_lsn: *end_lsn,
-                    commit_tick: *commit_tick,
-                }),
-                6,
-            ),
-            (9, [wal_end, reply, ..]) => (
-                Unit::Keepalive {
-                    wal_end: *wal_end,
-                    reply: *reply != 0,
-                },
-                2,
-            ),
-            (10, [write, flush, ..]) => (
-                Unit::Status {
-                    write: *write,
-                    flush: *flush,
-                },
-                2,
-            ),
-            (11, [rows, bytes, done, ..]) => (
-                Unit::CopyData {
-                    rows: *rows,
-                    bytes: *bytes,
-                    done: *done != 0,
-                },
-                3,
-            ),
-            (12, [id, bytes, kind, of, ..]) => (
-                Unit::HttpRequest {
-                    id: *id,
-                    bytes: *bytes,
-                    kind: usize::try_from(*kind)
-                        .ok()
-                        .and_then(|index| HTTP_KINDS.get(index).copied())
-                        .unwrap_or_else(|| panic!("unknown HTTP kind {kind}")),
-                    of: *of,
-                },
-                4,
-            ),
-            (13, [id, durable_at, ..]) => (
-                Unit::HttpResponse {
-                    id: *id,
-                    durable_at: *durable_at,
-                },
-                2,
-            ),
-            (tag, _) => panic!("malformed frame with tag {tag}"),
+#[inline]
+fn next_word(bytes: &mut &[u8]) -> Option<u64> {
+    let (chunk, rest) = bytes.split_first_chunk::<8>()?;
+    *bytes = rest;
+    Some(u64::from_le_bytes(*chunk))
+}
+
+#[inline]
+fn require_word(bytes: &mut &[u8], tag: u64) -> u64 {
+    next_word(bytes).unwrap_or_else(|| panic!("malformed frame with tag {tag}"))
+}
+
+/// Decodes a payload written by [`FrameWriter`], frame by frame.
+pub(crate) fn decode_each(mut bytes: &[u8], mut on_frame: impl FnMut(ConnId, Unit)) {
+    while let Some(conn) = next_word(&mut bytes) {
+        let Some(tag) = next_word(&mut bytes) else {
+            panic!("trailing bytes in a frame payload");
         };
-        frames.push((*conn, unit));
-        rest = &tail[used..];
+        let mut word = || require_word(&mut bytes, tag);
+        let unit = match tag {
+            0 => Unit::Syn {
+                kind: kind_from(word()),
+                one_way_us: word(),
+            },
+            1 => Unit::Ping,
+            2 => Unit::Pong,
+            3 => Unit::Close,
+            4 => Unit::Reset,
+            5 => Unit::Credit { consumed: word() },
+            6 => Unit::Query {
+                id: word(),
+                op: op_from(word()),
+                a: word(),
+                b: word(),
+            },
+            7 => Unit::Reply {
+                id: word(),
+                value: word(),
+            },
+            8 => Unit::Wal(WalChunk {
+                table: word(),
+                rows: word(),
+                wire_bytes: word(),
+                commits: word(),
+                end_lsn: word(),
+                commit_tick: word(),
+            }),
+            9 => Unit::Keepalive {
+                wal_end: word(),
+                reply: word() != 0,
+            },
+            10 => Unit::Status {
+                write: word(),
+                flush: word(),
+            },
+            11 => Unit::CopyData {
+                rows: word(),
+                bytes: word(),
+                done: word() != 0,
+            },
+            12 => Unit::HttpRequest {
+                id: word(),
+                bytes: word(),
+                kind: http_kind_from(word()),
+                of: word(),
+            },
+            13 => Unit::HttpResponse {
+                id: word(),
+                durable_at: word(),
+            },
+            other => panic!("malformed frame with tag {other}"),
+        };
+        on_frame(conn, unit);
     }
-    assert!(rest.is_empty(), "trailing bytes in a frame payload");
-    frames
 }

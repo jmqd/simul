@@ -165,9 +165,14 @@ impl DestinationAgent {
 impl Agent<Payload> for DestinationAgent {
     fn on_message(&mut self, ctx: &mut AgentContext<'_, Payload>, message: &Message<Payload>) {
         let now = ctx.time();
-        let events = self
-            .net
-            .receive(message, now, &self.config.faults, &mut self.network_rng);
+        let mut events = Vec::new();
+        self.net.receive_into(
+            message,
+            now,
+            &self.config.faults,
+            &mut self.network_rng,
+            &mut events,
+        );
         for event in events {
             match event {
                 NetEvent::Data(
