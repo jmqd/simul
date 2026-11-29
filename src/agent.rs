@@ -1151,9 +1151,8 @@ impl<M> AgentInitializer<M> {
             agent,
             options: AgentOptions {
                 initial_mode: mode,
-                initial_queue: VecDeque::new(),
                 name,
-                message_drain: MessageDrain::One,
+                ..AgentOptions::default()
             },
         }
     }
