@@ -485,6 +485,36 @@ struct Tick<'a, M> {
     trace: Option<&'a mut SimulationTrace>,
 }
 
+impl<M> Tick<'_, M> {
+    /// Opens the context for one callback of the agent at `handle`, with the
+    /// sleep already requested this visit, if any.
+    #[allow(clippy::inline_always, reason = "per-agent callback hot path")]
+    #[inline(always)]
+    fn context<'s>(
+        &'s mut self,
+        state: &'s AgentState<M>,
+        name: &'s str,
+        peers: Option<&'s Peers<'s, M>>,
+        handle: usize,
+        calls: u64,
+        sleep_until: Option<DiscreteTime>,
+    ) -> AgentContext<'s, M> {
+        AgentContext {
+            meta: &self.meta,
+            commands: &mut *self.commands,
+            tick_state: &mut *self.state,
+            state,
+            name,
+            peers,
+            sleep_until: sleep_until.unwrap_or(0),
+            calls,
+            id: AgentId::from_handle(handle),
+            message_processing_status: MessageProcessingStatus::Done,
+            sleep_requested: sleep_until.is_some(),
+        }
+    }
+}
+
 /// Tracks runnable handles in callback order and sleeping agents by wake time.
 struct SparseSchedule {
     /// One bit per agent; scanning words skips inactive agents without touching them.
@@ -907,19 +937,7 @@ fn visit_awake_agent<M>(
     }
     let proactive = wake_mode == WakeMode::Proactive;
     if agent.state.queue.is_empty() {
-        let mut ctx = AgentContext {
-            meta: &tick.meta,
-            commands: &mut *tick.commands,
-            tick_state: &mut *tick.state,
-            state: &agent.state,
-            name: &agent.name,
-            peers,
-            sleep_until: 0,
-            calls: 0,
-            id: AgentId::from_handle(handle),
-            message_processing_status: MessageProcessingStatus::Done,
-            sleep_requested: false,
-        };
+        let mut ctx = tick.context(&agent.state, &agent.name, peers, handle, 0, None);
         agent.agent.on_tick(&mut ctx);
         let requested_sleep = ctx.requested_sleep();
         apply_requested_sleep(agent, handle, wake_mode, requested_sleep, tick);
@@ -932,19 +950,7 @@ fn visit_awake_agent<M>(
     if tick.queue_depth_metric {
         agent.record_queue_depth(tick.meta.time);
     }
-    let mut ctx = AgentContext {
-        meta: &tick.meta,
-        commands: &mut *tick.commands,
-        tick_state: &mut *tick.state,
-        state: &agent.state,
-        name: &agent.name,
-        peers,
-        sleep_until: 0,
-        calls: 0,
-        id: AgentId::from_handle(handle),
-        message_processing_status: MessageProcessingStatus::Done,
-        sleep_requested: false,
-    };
+    let mut ctx = tick.context(&agent.state, &agent.name, peers, handle, 0, None);
     agent.agent.on_message(&mut ctx, &msg);
     let status = ctx.message_processing_status;
     if proactive {
@@ -1022,19 +1028,7 @@ fn visit_agent_multi_drain<M>(
         if tick.queue_depth_metric {
             agent.record_queue_depth(tick.meta.time);
         }
-        let mut ctx = AgentContext {
-            meta: &tick.meta,
-            commands: &mut *tick.commands,
-            tick_state: &mut *tick.state,
-            state: &agent.state,
-            name: &agent.name,
-            peers,
-            sleep_until: 0,
-            calls,
-            id: AgentId::from_handle(handle),
-            message_processing_status: MessageProcessingStatus::Done,
-            sleep_requested: false,
-        };
+        let mut ctx = tick.context(&agent.state, &agent.name, peers, handle, calls, None);
         agent.agent.on_message(&mut ctx, &msg);
         calls = ctx.calls;
         if ctx.sleep_requested {
@@ -1067,19 +1061,14 @@ fn visit_agent_multi_drain<M>(
         }
     }
     if proactive {
-        let mut ctx = AgentContext {
-            meta: &tick.meta,
-            commands: &mut *tick.commands,
-            tick_state: &mut *tick.state,
-            state: &agent.state,
-            name: &agent.name,
+        let mut ctx = tick.context(
+            &agent.state,
+            &agent.name,
             peers,
-            sleep_until: requested_sleep_until.unwrap_or(0),
+            handle,
             calls,
-            id: AgentId::from_handle(handle),
-            message_processing_status: MessageProcessingStatus::Done,
-            sleep_requested: requested_sleep_until.is_some(),
-        };
+            requested_sleep_until,
+        );
         agent.agent.on_tick(&mut ctx);
         if ctx.sleep_requested {
             requested_sleep_until = Some(ctx.sleep_until);
