@@ -484,17 +484,13 @@ impl MixedCrossEntropyOptimizer {
         select_and_order_elites(samples, valid_samples, elite_samples);
         let elites = &samples[..elite_samples];
         let generation_best = &elites[0];
-        let replace_best = self
-            .best
-            .as_ref()
-            .is_none_or(|best| generation_best.score >= best.score);
-        if replace_best {
-            self.best = Some(generation_best.clone());
-        }
-        let best_score = self
-            .best
-            .as_ref()
-            .map_or(generation_best.score, |best| best.score);
+        let best_score = match &self.best {
+            Some(best) if best.score > generation_best.score => best.score,
+            _ => {
+                self.best = Some(generation_best.clone());
+                generation_best.score
+            }
+        };
 
         if self.learning_rate > 0.0 {
             self.fit(elites);
@@ -696,10 +692,12 @@ fn fit_linear(units: &[f64], mean: &mut f64, std: &mut f64, min_std: f64, weight
 
 /// Smoothly fits a wrapped unit-interval Gaussian to normalized elite values.
 fn fit_circular(units: &[f64], mean: &mut f64, std: &mut f64, min_std: f64, weights: Smoothing) {
-    let (sin_sum, cos_sum) = units.iter().fold((0.0_f64, 0.0_f64), |(sines, cosines), &u| {
-        let (sine, cosine) = (u * TAU).sin_cos();
-        (sines + sine, cosines + cosine)
-    });
+    let (sin_sum, cos_sum) = units
+        .iter()
+        .fold((0.0_f64, 0.0_f64), |(sines, cosines), &u| {
+            let (sine, cosine) = (u * TAU).sin_cos();
+            (sines + sine, cosines + cosine)
+        });
     let elite_mean = if sin_sum.hypot(cos_sum) <= 1.0e-12 {
         *mean
     } else {
@@ -709,7 +707,11 @@ fn fit_circular(units: &[f64], mean: &mut f64, std: &mut f64, min_std: f64, weig
     *mean = if weights.keep <= 0.0 {
         elite_mean
     } else {
-        wrap_unit(weights.lr.mul_add(circular_delta_unit(*mean, elite_mean), *mean))
+        wrap_unit(
+            weights
+                .lr
+                .mul_add(circular_delta_unit(*mean, elite_mean), *mean),
+        )
     };
     *std = weights.std(*std, sum_sq, min_std);
 }
