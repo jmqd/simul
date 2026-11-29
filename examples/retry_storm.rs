@@ -51,6 +51,22 @@ struct Policy {
     queue_cap: usize,
 }
 
+/// Immediate fixed retries with a generous budget and a deep queue.
+const NAIVE: Policy = Policy {
+    backoff: BackoffKind::Fixed,
+    max_retries: 8,
+    timeout: 6,
+    queue_cap: 120,
+};
+
+/// Jittered exponential backoff with a small budget and a shallow queue.
+const RESILIENT: Policy = Policy {
+    backoff: BackoffKind::ExponentialJitter,
+    max_retries: 3,
+    timeout: 10,
+    queue_cap: 16,
+};
+
 /// Messages exchanged between the client workload, server, and fault injector.
 #[derive(Clone, Copy, Debug)]
 enum StormMessage {
@@ -139,10 +155,18 @@ impl ClientPool {
         }
     }
 
-    /// Converts a monotonic request ID into a dense `in_flight` slot index.
+    /// Returns the dense `in_flight` slot for monotonic `req_id`.
     #[inline]
-    fn slot_index(req_id: u64) -> Option<usize> {
-        usize::try_from(req_id).ok()
+    fn slot(&mut self, req_id: u64) -> Option<&mut Option<PendingRequest>> {
+        usize::try_from(req_id)
+            .ok()
+            .and_then(|idx| self.in_flight.get_mut(idx))
+    }
+
+    /// Returns the still-active request for `req_id`.
+    #[inline]
+    fn pending(&mut self, req_id: u64) -> Option<&mut PendingRequest> {
+        self.slot(req_id).and_then(Option::as_mut)
     }
 
     /// Resolves and caches the server identity.
@@ -161,8 +185,7 @@ impl ClientPool {
         next_attempt: u8,
     ) {
         if next_attempt > self.policy.max_retries {
-            if let Some(slot) = Self::slot_index(req_id).and_then(|idx| self.in_flight.get_mut(idx))
-            {
+            if let Some(slot) = self.slot(req_id) {
                 *slot = None;
             }
             return;
@@ -197,10 +220,7 @@ impl ClientPool {
             ctx.id(),
             StormMessage::Timeout { req_id, attempt },
         );
-        if let Some(entry) = Self::slot_index(req_id)
-            .and_then(|idx| self.in_flight.get_mut(idx))
-            .and_then(Option::as_mut)
-        {
+        if let Some(entry) = self.pending(req_id) {
             entry.attempt = attempt;
             entry.timeout_timer = Some(timer);
         }
@@ -215,9 +235,7 @@ impl Agent<StormMessage> for ClientPool {
     ) {
         match msg.payload {
             StormMessage::Response { req_id, ok } => {
-                let Some(slot) =
-                    Self::slot_index(req_id).and_then(|idx| self.in_flight.get_mut(idx))
-                else {
+                let Some(slot) = self.slot(req_id) else {
                     return;
                 };
                 if ok {
@@ -236,31 +254,24 @@ impl Agent<StormMessage> for ClientPool {
                     let Some(pending) = slot.as_mut() else {
                         return;
                     };
-                    let old_timer = pending.timeout_timer.take();
-                    let next_attempt = pending.attempt.saturating_add(1);
-                    if let Some(timer) = old_timer {
+                    if let Some(timer) = pending.timeout_timer.take() {
                         ctx.cancel_timer(timer);
                     }
+                    let next_attempt = pending.attempt.saturating_add(1);
                     self.schedule_retry(ctx, req_id, next_attempt);
                 }
             }
             StormMessage::Timeout { req_id, attempt } => {
-                let matched = Self::slot_index(req_id)
-                    .and_then(|idx| self.in_flight.get_mut(idx))
-                    .and_then(Option::as_mut);
-                if let Some(entry) = matched {
-                    if entry.attempt == attempt {
-                        entry.timeout_timer = None;
-                        let next_attempt = attempt.saturating_add(1);
-                        self.schedule_retry(ctx, req_id, next_attempt);
-                    }
+                if let Some(entry) = self
+                    .pending(req_id)
+                    .filter(|entry| entry.attempt == attempt)
+                {
+                    entry.timeout_timer = None;
+                    self.schedule_retry(ctx, req_id, attempt.saturating_add(1));
                 }
             }
             StormMessage::RetryNow { req_id, attempt } => {
-                if Self::slot_index(req_id)
-                    .and_then(|idx| self.in_flight.get(idx))
-                    .is_some_and(Option::is_some)
-                {
+                if self.pending(req_id).is_some() {
                     self.send_attempt(ctx, req_id, attempt);
                 }
             }
@@ -476,79 +487,75 @@ fn evaluate_policy(policy: &Policy, ctx: &TrialContext) -> Result<StormOutcome, 
     })
 }
 
+/// Typed record of one retry-storm trial.
+type StormRecord = TrialRecord<StormOutcome, SimulationError>;
+
 /// Runs a batch of trials using `run_parallel` when the `parallel` feature is
 /// enabled, or `run_serial` otherwise, returning records in canonical order.
 fn run_batch(
     seed: MasterSeed,
     trials: impl IntoIterator<Item = TrialSpec<Policy>>,
-) -> Result<Vec<TrialRecord<StormOutcome, SimulationError>>, Box<dyn std::error::Error>> {
+) -> Result<Vec<StormRecord>, Box<dyn std::error::Error>> {
     #[cfg(feature = "parallel")]
     {
         use std::num::NonZeroUsize;
         let workers = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
         let config = simul::experiment::ParallelConfig::new(workers, NonZeroUsize::MAX);
-        let records = simul::experiment::run_parallel(
+        Ok(simul::experiment::run_parallel(
             seed,
             trials,
             config,
             || Ok::<(), std::convert::Infallible>(()),
             |_ws, policy, ctx| evaluate_policy(policy, ctx),
-        )?;
-        Ok(records)
+        )?)
     }
     #[cfg(not(feature = "parallel"))]
     {
-        let records = simul::experiment::run_serial(seed, trials, evaluate_policy)?;
-        Ok(records)
+        Ok(simul::experiment::run_serial(
+            seed,
+            trials,
+            evaluate_policy,
+        )?)
     }
+}
+
+/// `reps` replications of `NAIVE` (candidate 0) then `RESILIENT` (candidate 1),
+/// sharing one common-random group so the comparison is paired.
+fn naive_vs_resilient(reps: u32) -> impl Iterator<Item = TrialSpec<Policy>> {
+    let schedule = FixedReplications::new(reps, 1);
+    schedule
+        .trials(CandidateId::new(0), NAIVE)
+        .chain(schedule.trials(CandidateId::new(1), RESILIENT))
+}
+
+/// Sums `metric` over successful records and divides by the record count.
+fn mean_outcome(records: &[StormRecord], metric: impl Fn(&StormOutcome) -> f64) -> f64 {
+    records
+        .iter()
+        .filter_map(|r| r.result.as_ref().ok().map(&metric))
+        .sum::<f64>()
+        / records.len() as f64
 }
 
 /// Compares the naive and resilient policies using paired CRN statistics and
 /// replays a forensic trace of the worst naive trial around the fault window.
 fn compare_and_forensic(seed: MasterSeed) -> Result<(), Box<dyn std::error::Error>> {
-    let naive = Policy {
-        backoff: BackoffKind::Fixed,
-        max_retries: 8,
-        timeout: 6,
-        queue_cap: 120,
-    };
-    let resilient = Policy {
-        backoff: BackoffKind::ExponentialJitter,
-        max_retries: 3,
-        timeout: 10,
-        queue_cap: 16,
-    };
-
     let reps = 24;
-    let schedule = FixedReplications::new(reps, 1);
-    let trials = schedule
-        .trials(CandidateId::new(0), naive)
-        .chain(schedule.trials(CandidateId::new(1), resilient));
-    let records = run_batch(seed, trials)?;
+    let records = run_batch(seed, naive_vs_resilient(reps))?;
 
     let (naive_records, resilient_records) = records.split_at(reps as usize);
-    let naive_p99 = aggregate_quantiles(
-        naive_records,
-        |o| o.recovery_p99_latency,
-        FailurePolicy::RejectCandidate,
-        NonFinitePolicy::RejectCandidate,
-    )?
-    .statistics;
-    let resilient_p99 = aggregate_quantiles(
-        resilient_records,
-        |o| o.recovery_p99_latency,
-        FailurePolicy::RejectCandidate,
-        NonFinitePolicy::RejectCandidate,
-    )?
-    .statistics;
-    let avg_retries =
-        |slice: &[simul::experiment::TrialRecord<StormOutcome, SimulationError>]| {
-            slice
-                .iter()
-                .filter_map(|r| r.result.as_ref().ok().map(|o| o.total_retries as f64))
-                .sum::<f64>()
-                / slice.len() as f64
-        };
+    let p99_statistics = |records: &[StormRecord]| {
+        aggregate_quantiles(
+            records,
+            |o| o.recovery_p99_latency,
+            FailurePolicy::RejectCandidate,
+            NonFinitePolicy::RejectCandidate,
+        )
+        .map(|summary| summary.statistics)
+    };
+    let naive_p99 = p99_statistics(naive_records)?;
+    let resilient_p99 = p99_statistics(resilient_records)?;
+    let avg_retries = |records| mean_outcome(records, |o| o.total_retries as f64);
     let paired_success = compare_paired_candidates(
         &records,
         CandidateId::new(0),
@@ -584,15 +591,15 @@ fn compare_and_forensic(seed: MasterSeed) -> Result<(), Box<dyn std::error::Erro
         );
     }
 
-    if let Some(worst) = naive_records.iter().max_by(|a, b| {
-        let la = a.result.as_ref().map_or(0.0, |o| o.recovery_p99_latency);
-        let lb = b.result.as_ref().map_or(0.0, |o| o.recovery_p99_latency);
-        la.total_cmp(&lb)
-    }) {
+    let p99 = |r: &StormRecord| r.result.as_ref().map_or(0.0, |o| o.recovery_p99_latency);
+    if let Some(worst) = naive_records
+        .iter()
+        .max_by(|a, b| p99(a).total_cmp(&p99(b)))
+    {
         let report = forensic_replay_trial_with_payloads(
             worst.replay,
             ReplayWindow::new(FAULT_START, Some(FAULT_END + 25)),
-            |ctx| build_simulation(naive, ctx),
+            |ctx| build_simulation(NAIVE, ctx),
         )?;
         let perfetto = report.trace.to_perfetto_json();
         println!(
@@ -653,18 +660,11 @@ fn optimize_pareto(seed: MasterSeed) -> Result<(), Box<dyn std::error::Error>> {
         }
         let gen_records = run_batch(seed, trials)?;
         let mut batch = Vec::with_capacity(decoded.len());
-        for (idx, (cid, policy, pt)) in decoded.into_iter().enumerate() {
-            let cand_records = &gen_records[idx * eval_reps..(idx + 1) * eval_reps];
-            let avg_success = cand_records
-                .iter()
-                .filter_map(|r| r.result.as_ref().ok().map(|o| o.recovery_success_rate))
-                .sum::<f64>()
-                / 4.0;
-            let avg_p99 = cand_records
-                .iter()
-                .filter_map(|r| r.result.as_ref().ok().map(|o| o.recovery_p99_latency))
-                .sum::<f64>()
-                / 4.0;
+        for ((cid, policy, pt), cand_records) in
+            decoded.into_iter().zip(gen_records.chunks(eval_reps))
+        {
+            let avg_success = mean_outcome(cand_records, |o| o.recovery_success_rate);
+            let avg_p99 = mean_outcome(cand_records, |o| o.recovery_p99_latency);
             archive.insert(cid, policy, vec![avg_p99, avg_success])?;
             let score = avg_success.mul_add(100.0, -avg_p99);
             batch.push(MixedCrossEntropySample::new(pt, score));
@@ -707,23 +707,8 @@ mod tests {
     #[test]
     fn resilient_policy_outperforms_naive_after_transient_fault() {
         let seed = MasterSeed::from_u64(77);
-        let naive = Policy {
-            backoff: BackoffKind::Fixed,
-            max_retries: 8,
-            timeout: 6,
-            queue_cap: 120,
-        };
-        let resilient = Policy {
-            backoff: BackoffKind::ExponentialJitter,
-            max_retries: 3,
-            timeout: 10,
-            queue_cap: 16,
-        };
-        let schedule = FixedReplications::new(8, 1);
-        let trials = schedule
-            .trials(CandidateId::new(0), naive)
-            .chain(schedule.trials(CandidateId::new(1), resilient));
-        let records = simul::experiment::run_serial(seed, trials, evaluate_policy).expect("run");
+        let records = simul::experiment::run_serial(seed, naive_vs_resilient(8), evaluate_policy)
+            .expect("run");
         let paired_p99 = compare_paired_candidates(
             &records,
             CandidateId::new(0),
