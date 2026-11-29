@@ -72,19 +72,15 @@ where
         }
 
         let candidate_is_best = best_score.is_none_or(|score| candidate_score >= score);
+        if current_is_best && !candidate_is_best {
+            detached_best = Some(current_state);
+        }
+        current_state = candidate;
+        current_score = candidate_score;
+        current_is_best = candidate_is_best;
         if candidate_is_best {
-            current_state = candidate;
-            current_score = candidate_score;
             best_score = Some(candidate_score);
-            current_is_best = true;
             detached_best = None;
-        } else {
-            if current_is_best {
-                detached_best = Some(current_state);
-            }
-            current_state = candidate;
-            current_score = candidate_score;
-            current_is_best = false;
         }
     }
 
