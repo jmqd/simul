@@ -1,9 +1,7 @@
 //! A simple benchmark for baseline simulation perf.
-#![allow(clippy::missing_docs_in_private_items, clippy::expect_used)]
-#[macro_use]
-extern crate criterion;
+#![allow(clippy::missing_docs_in_private_items)]
 
-use criterion::{Criterion, criterion_group};
+use criterion::{Criterion, criterion_group, criterion_main};
 use simul::agent::{periodic_consumer, periodic_producer};
 use simul::{Halt, Simulation};
 use std::hint::black_box;
@@ -34,17 +32,11 @@ fn simple_periodic_bench(c: &mut Criterion) {
     let mut group = c.benchmark_group("simple periodic bench");
 
     group.bench_function("benchmark", |b| {
-        b.iter(|| {
-            let simulation = run_periodic_simulation(1_000, false, 0);
-            black_box(simulation.time());
-        });
+        b.iter(|| black_box(run_periodic_simulation(1_000, false, 0).time()));
     });
 
     group.bench_function("10_000_ticks", |b| {
-        b.iter(|| {
-            let simulation = run_periodic_simulation(10_000, false, 0);
-            black_box(simulation.time());
-        });
+        b.iter(|| black_box(run_periodic_simulation(10_000, false, 0).time()));
     });
 
     group.bench_function("1_000_ticks_with_queue_metrics", |b| {
@@ -56,10 +48,7 @@ fn simple_periodic_bench(c: &mut Criterion) {
 
     for idle_agents in [1_000, 10_000] {
         group.bench_function(format!("10_000_ticks_{idle_agents}_idle_agents"), |b| {
-            b.iter(|| {
-                let simulation = run_periodic_simulation(10_000, false, idle_agents);
-                black_box(simulation.time());
-            });
+            b.iter(|| black_box(run_periodic_simulation(10_000, false, idle_agents).time()));
         });
     }
 }
