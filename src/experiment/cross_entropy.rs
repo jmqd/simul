@@ -550,14 +550,10 @@ fn validate_config<const N: usize>(
     if N == 0 {
         return Err(CrossEntropyError::EmptySearchSpace);
     }
-    if !config.elite_fraction.is_finite()
-        || config.elite_fraction <= 0.0
-        || config.elite_fraction > 1.0
-    {
+    if !(config.elite_fraction > 0.0 && config.elite_fraction <= 1.0) {
         return Err(CrossEntropyError::InvalidEliteFraction);
     }
-    if !config.learning_rate.is_finite() || config.learning_rate < 0.0 || config.learning_rate > 1.0
-    {
+    if !(0.0..=1.0).contains(&config.learning_rate) {
         return Err(CrossEntropyError::InvalidLearningRate);
     }
 
