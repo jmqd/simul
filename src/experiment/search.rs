@@ -1098,14 +1098,18 @@ fn validate_sobol_bounds(bounds: &[(f64, f64)]) -> Result<(), SobolError> {
     Ok(())
 }
 
-/// Advances the Gray-code Sobol state for sample `index > 0`.
+/// Visits the first `samples` Gray-code Sobol states, starting from `state`.
 #[inline]
-fn advance_sobol_state(state: &mut [u32], index: usize) {
-    let bit = index.trailing_zeros() as usize;
-    if let Some(dir_row) = SOBOL_DIRECTIONS.get(bit) {
-        for (slot, &dir) in state.iter_mut().zip(dir_row) {
-            *slot ^= dir;
+fn for_each_sobol_state(state: &mut [u32], samples: usize, mut visit: impl FnMut(&[u32])) {
+    visit(state);
+    for index in 1..samples {
+        let bit = index.trailing_zeros() as usize;
+        if let Some(dir_row) = SOBOL_DIRECTIONS.get(bit) {
+            for (slot, &dir) in state.iter_mut().zip(dir_row) {
+                *slot ^= dir;
+            }
         }
+        visit(state);
     }
 }
 
@@ -1133,11 +1137,12 @@ fn push_sobol_fast(
 }
 
 /// Core Sobol generator assuming `bounds` was already validated and has at most
-/// [`MAX_SOBOL_DIMENSIONS`] dimensions.
+/// [`MAX_SOBOL_DIMENSIONS`] dimensions; `state` holds the per-dimension digital
+/// shifts.
 fn generate_sobol_validated(
     samples: usize,
     bounds: &[(f64, f64)],
-    shifts: Option<&[u32]>,
+    mut state: [u32; MAX_SOBOL_DIMENSIONS],
 ) -> Vec<Vec<f64>> {
     let dims = bounds.len();
     let mut points = Vec::with_capacity(samples);
@@ -1145,11 +1150,7 @@ fn generate_sobol_validated(
         points.resize_with(samples, Vec::new);
         return points;
     }
-    let mut state = [0_u32; MAX_SOBOL_DIMENSIONS];
     let active_state = &mut state[..dims];
-    if let Some(shifts) = shifts {
-        active_state.copy_from_slice(&shifts[..dims]);
-    }
 
     let mut lowers = [0.0_f64; MAX_SOBOL_DIMENSIONS];
     let mut scaled_widths = [0.0_f64; MAX_SOBOL_DIMENSIONS];
@@ -1174,14 +1175,12 @@ fn generate_sobol_validated(
         let scaled_widths = &scaled_widths[..dims];
         let mut buf = [0.0_f64; MAX_SOBOL_DIMENSIONS];
         let active_buf = &mut buf[..dims];
-        push_sobol_fast(active_state, lowers, scaled_widths, active_buf, &mut points);
-        for index in 1..samples {
-            advance_sobol_state(active_state, index);
-            push_sobol_fast(active_state, lowers, scaled_widths, active_buf, &mut points);
-        }
+        for_each_sobol_state(active_state, samples, |state| {
+            push_sobol_fast(state, lowers, scaled_widths, active_buf, &mut points);
+        });
     } else {
-        let push_fallback = |cur_state: &[u32], out: &mut Vec<Vec<f64>>| {
-            let point = cur_state
+        for_each_sobol_state(active_state, samples, |state| {
+            let point = state
                 .iter()
                 .zip(bounds)
                 .map(|(&s, &(lower, upper))| {
@@ -1189,13 +1188,8 @@ fn generate_sobol_validated(
                     scale_unit_to_bound(fraction, lower, upper)
                 })
                 .collect();
-            out.push(point);
-        };
-        push_fallback(active_state, &mut points);
-        for index in 1..samples {
-            advance_sobol_state(active_state, index);
-            push_fallback(active_state, &mut points);
-        }
+            points.push(point);
+        });
     }
     points
 }
@@ -1226,7 +1220,11 @@ fn generate_sobol_validated(
 /// ```
 pub fn sample_sobol(samples: usize, bounds: &[(f64, f64)]) -> Result<Vec<Vec<f64>>, SobolError> {
     validate_sobol_bounds(bounds)?;
-    Ok(generate_sobol_validated(samples, bounds, None))
+    Ok(generate_sobol_validated(
+        samples,
+        bounds,
+        [0; MAX_SOBOL_DIMENSIONS],
+    ))
 }
 
 /// Produces a digitally shifted (scrambled) Sobol quasi-random sequence seeded
@@ -1246,9 +1244,6 @@ pub fn sample_sobol_scrambled(
     bounds: &[(f64, f64)],
 ) -> Result<Vec<Vec<f64>>, SobolError> {
     validate_sobol_bounds(bounds)?;
-    if samples == 0 || bounds.is_empty() {
-        return Ok(vec![Vec::new(); samples]);
-    }
     let deriver = SeedDeriver::new(master_seed);
     let mut shifts = [0_u32; MAX_SOBOL_DIMENSIONS];
     for (dim, slot) in shifts[..bounds.len()].iter_mut().enumerate() {
@@ -1257,11 +1252,7 @@ pub fn sample_sobol_scrambled(
             .rng();
         *slot = rand::Rng::next_u32(&mut rng);
     }
-    Ok(generate_sobol_validated(
-        samples,
-        bounds,
-        Some(&shifts[..bounds.len()]),
-    ))
+    Ok(generate_sobol_validated(samples, bounds, shifts))
 }
 
 #[cfg(test)]
