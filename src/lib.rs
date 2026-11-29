@@ -2000,7 +2000,7 @@ impl<M> Simulation<M> {
 
                 SpecialCommand::CancelTimer { sender, timer } => {
                     if timer.arrival > next_time && self.cancel_timer(timer) && trace_active {
-                        self.record_trace_cancelled(sender.index(), timer);
+                        self.record_trace(sender, TraceEventKind::TimerCancelled { timer });
                     }
                 }
 
@@ -2010,7 +2010,10 @@ impl<M> Simulation<M> {
 
                 SpecialCommand::HaltSimulation { sender, reason } => {
                     if trace_active {
-                        self.record_trace_halt(sender.index(), &reason);
+                        let kind = TraceEventKind::HaltInterrupt {
+                            reason: reason.clone(),
+                        };
+                        self.record_trace(sender, kind);
                     }
                     // The first interrupt in issue order ends the run.
                     interrupt.get_or_insert(reason);
@@ -2079,31 +2082,12 @@ impl<M> Simulation<M> {
         }
     }
 
-    /// Appends a [`TraceEventKind::TimerCancelled`] event when tracing is active.
+    /// Appends an event at the current tick when tracing is active.
     #[cold]
     #[inline(never)]
-    fn record_trace_cancelled(&mut self, handle: usize, timer: TimerId) {
+    fn record_trace(&mut self, agent: AgentId, kind: TraceEventKind) {
         if let Some(recorder) = self.trace.as_mut().filter(|r| r.enabled) {
-            recorder.trace.push(
-                self.time,
-                AgentId::from_handle(handle),
-                TraceEventKind::TimerCancelled { timer },
-            );
-        }
-    }
-
-    /// Appends a [`TraceEventKind::HaltInterrupt`] event when tracing is active.
-    #[cold]
-    #[inline(never)]
-    fn record_trace_halt(&mut self, handle: usize, reason: &str) {
-        if let Some(recorder) = self.trace.as_mut().filter(|r| r.enabled) {
-            recorder.trace.push(
-                self.time,
-                AgentId::from_handle(handle),
-                TraceEventKind::HaltInterrupt {
-                    reason: reason.to_string(),
-                },
-            );
+            recorder.trace.push(self.time, agent, kind);
         }
     }
 
@@ -2124,7 +2108,10 @@ impl<M> Simulation<M> {
                     self.agents[sender_handle].name
                 );
                 if self.trace_active() {
-                    self.record_trace_halt(sender_handle, &reason);
+                    let kind = TraceEventKind::HaltInterrupt {
+                        reason: reason.clone(),
+                    };
+                    self.record_trace(AgentId::from_handle(sender_handle), kind);
                 }
                 Some(reason)
             }
@@ -2149,7 +2136,7 @@ impl<M> Simulation<M> {
             if let SpecialCommand::CancelTimer { sender, timer } = *command {
                 if timer.arrival <= next_time {
                     if self.cancel_timer(timer) && self.trace_active() {
-                        self.record_trace_cancelled(sender.index(), timer);
+                        self.record_trace(sender, TraceEventKind::TimerCancelled { timer });
                     }
                     if timer.arrival == next_time {
                         cancelled_next_tick.push(timer);
