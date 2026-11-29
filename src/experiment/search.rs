@@ -1050,38 +1050,32 @@ const U32_TO_UNIT_F64: f64 = 1.0 / ((1_u64 << 32) as f64);
 /// one contiguous row per sample.
 const fn build_sobol_directions() -> [[u32; MAX_SOBOL_DIMENSIONS]; 32] {
     let mut table = [[0_u32; MAX_SOBOL_DIMENSIONS]; 32];
-    let mut bit = 0_usize;
-    let mut bit_u32 = 0_u32;
+    let mut bit = 0_u32;
     while bit < 32 {
-        table[bit][0] = 1_u32 << (31 - bit_u32);
+        table[bit as usize][0] = 1 << (31 - bit);
         bit += 1;
-        bit_u32 += 1;
     }
 
     let mut dim = 1_usize;
     while dim < MAX_SOBOL_DIMENSIONS {
         let spec = &SOBOL_DIM_SPECS[dim - 1];
-        let s = spec.degree as usize;
-        let mut i = 0_usize;
-        let mut i_u32 = 0_u32;
+        let s = spec.degree;
+        let mut i = 0_u32;
         while i < s {
-            table[i][dim] = spec.init_m[i] << (31 - i_u32);
+            table[i as usize][dim] = spec.init_m[i as usize] << (31 - i);
             i += 1;
-            i_u32 += 1;
         }
         while i < 32 {
-            let mut val = table[i - s][dim] ^ (table[i - s][dim] >> spec.degree);
-            let mut k = 1_usize;
-            let mut k_u32 = 1_u32;
+            let prev = table[(i - s) as usize][dim];
+            let mut val = prev ^ (prev >> s);
+            let mut k = 1_u32;
             while k < s {
-                let shift = spec.degree - 1 - k_u32;
-                if ((spec.poly_a >> shift) & 1) != 0 {
-                    val ^= table[i - k][dim];
+                if ((spec.poly_a >> (s - 1 - k)) & 1) != 0 {
+                    val ^= table[(i - k) as usize][dim];
                 }
                 k += 1;
-                k_u32 += 1;
             }
-            table[i][dim] = val;
+            table[i as usize][dim] = val;
             i += 1;
         }
         dim += 1;
