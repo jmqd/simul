@@ -1780,51 +1780,37 @@ impl<M> Simulation<M> {
     /// are omitted. Needs no message history.
     #[must_use]
     pub fn calc_avg_wait_statistics(&self) -> NameStatistics<f64> {
-        let mut data = NameStatistics::new();
-        for agent in &self.agents {
-            if let Some(wait) = agent.avg_wait() {
-                data.insert(agent.name.clone(), wait);
-            }
-        }
-
-        data
+        self.agents
+            .iter()
+            .filter_map(|agent| agent.avg_wait().map(|wait| (agent.name.clone(), wait)))
+            .collect()
     }
 
     /// Calculates the statistics of queue lengths.
     /// Mostly useful for checking which agents still have queues of work after halting.
     #[must_use]
     pub fn calc_queue_len_statistics(&self) -> NameStatistics<usize> {
-        let mut data = NameStatistics::with_capacity(self.agents.len());
-
-        for agent in &self.agents {
-            data.insert(agent.name.clone(), agent.state.queue.len());
-        }
-
-        data
+        self.name_statistics(|agent| agent.state.queue.len())
     }
 
     /// Counts the messages each agent consumed.
     #[must_use]
     pub fn calc_consumed_len_statistics(&self) -> NameStatistics<u64> {
-        let mut data = NameStatistics::with_capacity(self.agents.len());
-
-        for agent in &self.agents {
-            data.insert(agent.name.clone(), agent.consumed_count());
-        }
-
-        data
+        self.name_statistics(SimulationAgent::consumed_count)
     }
 
     /// Counts the messages each agent sent, delivered or not.
     #[must_use]
     pub fn calc_produced_len_statistics(&self) -> NameStatistics<u64> {
-        let mut data = NameStatistics::with_capacity(self.agents.len());
+        self.name_statistics(SimulationAgent::produced_count)
+    }
 
-        for agent in &self.agents {
-            data.insert(agent.name.clone(), agent.produced_count());
-        }
-
-        data
+    /// Maps every agent's name to `value(agent)`.
+    fn name_statistics<V>(&self, value: impl Fn(&SimulationAgent<M>) -> V) -> NameStatistics<V> {
+        self.agents
+            .iter()
+            .map(|agent| (agent.name.clone(), value(agent)))
+            .collect()
     }
 
     /// Returns the earliest tick at or after `now` at which some agent can act,
