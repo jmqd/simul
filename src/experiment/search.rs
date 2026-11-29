@@ -1281,12 +1281,10 @@ mod tests {
     #[test]
     fn ask_batching_does_not_change_proposals() {
         let seed = MasterSeed::from_u64(88);
-        let generator = |rng: &mut TrialRng| rng.next_u64();
-        let mut one_batch = SeededRandomSearch::new(seed, 5, generator, MaxI32);
+        let mut one_batch = SeededRandomSearch::new(seed, 5, TrialRng::next_u64, MaxI32);
         let all = one_batch.ask(5);
 
-        let generator = |rng: &mut TrialRng| rng.next_u64();
-        let mut split = SeededRandomSearch::new(seed, 5, generator, MaxI32);
+        let mut split = SeededRandomSearch::new(seed, 5, TrialRng::next_u64, MaxI32);
         let mut split_asked = split.ask(2);
         split_asked.extend(split.ask(99));
         assert_eq!(all, split_asked);
@@ -1312,8 +1310,7 @@ mod tests {
         assert_eq!(0, search.status().outstanding);
 
         let retried = search.ask(3);
-        let generator = |rng: &mut TrialRng| rng.next_u64();
-        let mut fresh = SeededRandomSearch::new(seed, 3, generator, MaxI32);
+        let mut fresh = SeededRandomSearch::new(seed, 3, TrialRng::next_u64, MaxI32);
         assert_eq!(fresh.ask(3), retried);
     }
 
@@ -1321,22 +1318,14 @@ mod tests {
     fn tells_reject_unknown_and_duplicate_tokens_atomically() {
         let mut search = SeededRandomSearch::new(MasterSeed::from_u64(1), 1, |_| 7_u64, MaxI32);
         let asked = search.ask(1);
-        let unknown = Told {
-            token: ProposalToken::new(99),
-            candidate: CandidateId::new(1),
-            summary: summary(1, 2),
-        };
+        let unknown = scored(ProposalToken::new(99), 1, 2);
         assert_eq!(
             search.tell(&[unknown]),
             Err(TellError::UnknownToken(ProposalToken::new(99)))
         );
         assert_eq!(search.status().outstanding, 1);
 
-        let valid = Told {
-            token: asked[0].token,
-            candidate: CandidateId::new(1),
-            summary: summary(1, 2),
-        };
+        let valid = scored(asked[0].token, 1, 2);
         search
             .tell(std::slice::from_ref(&valid))
             .expect("valid tell should be accepted");
@@ -1360,12 +1349,10 @@ mod tests {
         let policy = PanicsOnce(std::cell::Cell::new(true));
         let mut search = SeededRandomSearch::new(MasterSeed::from_u64(1), 3, |_| 7_u64, policy);
         let asked = search.ask(3);
-        let batch: Vec<_> = (0..3)
-            .map(|index| Told {
-                token: asked[index].token,
-                candidate: CandidateId::new(index as u64),
-                summary: summary(index as u64, 1),
-            })
+        let batch: Vec<_> = asked
+            .iter()
+            .zip(0..)
+            .map(|(proposal, candidate)| told(proposal.token, candidate))
             .collect();
         let before = search.status();
         let outcome =
@@ -1458,18 +1445,7 @@ mod tests {
         let mut search = SeededRandomSearch::new(MasterSeed::from_u64(1), 2, |_| 7_u64, MaxI32);
         let asked = search.ask(2);
         search
-            .tell(&[
-                Told {
-                    token: asked[0].token,
-                    candidate: CandidateId::new(9),
-                    summary: summary(9, 5),
-                },
-                Told {
-                    token: asked[1].token,
-                    candidate: CandidateId::new(2),
-                    summary: summary(2, 5),
-                },
-            ])
+            .tell(&[scored(asked[0].token, 9, 5), scored(asked[1].token, 2, 5)])
             .expect("valid tell batch should be accepted");
         let best = search.best().expect("a told candidate should become best");
         assert_eq!(best.candidate_id, CandidateId::new(2));
@@ -1478,10 +1454,14 @@ mod tests {
     }
 
     fn told(token: ProposalToken, candidate: u64) -> Told<i32> {
+        scored(token, candidate, 1)
+    }
+
+    fn scored(token: ProposalToken, candidate: u64, score: i32) -> Told<i32> {
         Told {
             token,
             candidate: CandidateId::new(candidate),
-            summary: summary(candidate, 1),
+            summary: summary(candidate, score),
         }
     }
 
@@ -1570,11 +1550,7 @@ mod tests {
         let mut search = SeededRandomSearch::new(MasterSeed::from_u64(1), 2, |_| 7_u64, MaxI32);
         let asked = search.ask(2);
         search
-            .tell(&[Told {
-                token: asked[0].token,
-                candidate: CandidateId::new(3),
-                summary: summary(3, 1),
-            }])
+            .tell(&[told(asked[0].token, 3)])
             .expect("first result should be accepted");
         let status = search.status();
         let best = search.best().cloned();
@@ -1601,11 +1577,7 @@ mod tests {
         }
 
         search
-            .tell(&[Told {
-                token: asked[1].token,
-                candidate: CandidateId::new(4),
-                summary: summary(4, 2),
-            }])
+            .tell(&[scored(asked[1].token, 4, 2)])
             .expect("rejected results must leave the proposal pending");
         assert!(search.status().finished);
         assert_eq!(
@@ -1923,36 +1895,25 @@ mod tests {
     fn descending_and_unordered_batches_validate_and_match_ascending_winner() {
         for size in [4, SCANNED_TELL_BATCH + 4] {
             let budget = u64::try_from(size).expect("small batch");
-            let mut asc = SeededRandomSearch::new(
-                MasterSeed::from_u64(7),
-                budget,
-                |rng| rng.next_u64() % 100,
-                MaxI32,
-            );
-            let mut desc = SeededRandomSearch::new(
-                MasterSeed::from_u64(7),
-                budget,
-                |rng| rng.next_u64() % 100,
-                MaxI32,
-            );
-            let mut unord = SeededRandomSearch::new(
-                MasterSeed::from_u64(7),
-                budget,
-                |rng| rng.next_u64() % 100,
-                MaxI32,
-            );
+            let new_search = || {
+                SeededRandomSearch::new(
+                    MasterSeed::from_u64(7),
+                    budget,
+                    |rng: &mut TrialRng| rng.next_u64() % 100,
+                    MaxI32,
+                )
+            };
+            let mut asc = new_search();
+            let mut desc = new_search();
+            let mut unord = new_search();
 
             let asked_a = asc.ask(size);
             let asked_d = desc.ask(size);
             let asked_u = unord.ask(size);
             let batch: Vec<Told<i32>> = asked_a
                 .iter()
-                .enumerate()
-                .map(|(i, p)| Told {
-                    token: p.token,
-                    candidate: CandidateId::new(i as u64),
-                    summary: summary(i as u64, 5),
-                })
+                .zip(0..)
+                .map(|(p, i)| scored(p.token, i, 5))
                 .collect();
 
             let mut rev_batch = batch.clone();
