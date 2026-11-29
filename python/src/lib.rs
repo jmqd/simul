@@ -1171,6 +1171,60 @@ fn validate_py_sequence(obj: &Bound<'_, PyAny>) -> PyResult<()> {
     Ok(())
 }
 
+/// Exact `list` or `tuple` whose items can be read as borrowed pointers
+/// without refcount churn.
+trait BorrowedSeq<'py> {
+    fn seq_len(&self) -> usize;
+    /// Returns item `idx` as a borrowed pointer; callers keep `idx` below the
+    /// current length before dereferencing it.
+    fn borrowed_item(&self, idx: ffi::Py_ssize_t) -> *mut ffi::PyObject;
+    fn owned_item(&self, i: usize) -> PyResult<Bound<'py, PyAny>>;
+}
+
+impl<'py> BorrowedSeq<'py> for Bound<'py, PyList> {
+    fn seq_len(&self) -> usize {
+        self.len()
+    }
+    fn borrowed_item(&self, idx: ffi::Py_ssize_t) -> *mut ffi::PyObject {
+        // SAFETY: `self` is a live list and the GIL is held; out-of-range
+        // indices return NULL instead of reading out of bounds.
+        unsafe { ffi::PyList_GetItem(self.as_ptr(), idx) }
+    }
+    fn owned_item(&self, i: usize) -> PyResult<Bound<'py, PyAny>> {
+        self.get_item(i)
+    }
+}
+
+impl<'py> BorrowedSeq<'py> for Bound<'py, PyTuple> {
+    fn seq_len(&self) -> usize {
+        self.len()
+    }
+    fn borrowed_item(&self, idx: ffi::Py_ssize_t) -> *mut ffi::PyObject {
+        // SAFETY: `self` is a live tuple and the GIL is held; out-of-range
+        // indices return NULL instead of reading out of bounds.
+        unsafe { ffi::PyTuple_GetItem(self.as_ptr(), idx) }
+    }
+    fn owned_item(&self, i: usize) -> PyResult<Bound<'py, PyAny>> {
+        self.get_item(i)
+    }
+}
+
+/// Returns the shared length of `a` and `b`, or a `ValueError` with `msg`.
+fn equal_len<'py>(
+    a: &impl BorrowedSeq<'py>,
+    b: &impl BorrowedSeq<'py>,
+    msg: &'static str,
+) -> PyResult<usize> {
+    let len = a.seq_len();
+    if len == b.seq_len() {
+        Ok(len)
+    } else {
+        Err(PyValueError::new_err(msg))
+    }
+}
+
+const PAIR_LEN_ERR: &str = "baseline and challenger must have equal length";
+
 /// Extracts an `f64` from a borrowed `PyObject` pointer inside a `list` or `tuple`
 /// without refcount churn when it is an exact Python `float`.
 #[inline]
@@ -1197,44 +1251,11 @@ fn for_each_py_f64(
     seq: &Bound<'_, PyAny>,
     mut observe: impl FnMut(f64) -> Result<(), ReduceError>,
 ) -> PyResult<()> {
-    let float_type = &raw mut ffi::PyFloat_Type;
     if let Ok(list) = seq.cast_exact::<PyList>() {
-        let mut len = list.len();
-        let mut i = 0;
-        while i < len {
-            let Ok(idx) = ffi::Py_ssize_t::try_from(i) else {
-                break;
-            };
-            // SAFETY: `list` is live, GIL is held, and `i < len == list.len()`.
-            let item = unsafe { ffi::PyList_GetItem(list.as_ptr(), idx) };
-            let val = if let Some(v) = extract_borrowed_f64(item, float_type) {
-                v
-            } else {
-                let v = list.get_item(i)?.extract::<f64>()?;
-                len = list.len();
-                v
-            };
-            observe(val).map_err(value_err)?;
-            i += 1;
-        }
-        return Ok(());
+        return for_each_borrowed_f64(list, observe);
     }
     if let Ok(tuple) = seq.cast_exact::<PyTuple>() {
-        let len = tuple.len();
-        for i in 0..len {
-            let Ok(idx) = ffi::Py_ssize_t::try_from(i) else {
-                break;
-            };
-            // SAFETY: `tuple` is immutable and live while GIL is held, and `i < len`.
-            let item = unsafe { ffi::PyTuple_GetItem(tuple.as_ptr(), idx) };
-            let val = if let Some(v) = extract_borrowed_f64(item, float_type) {
-                v
-            } else {
-                tuple.get_item(i)?.extract::<f64>()?
-            };
-            observe(val).map_err(value_err)?;
-        }
-        return Ok(());
+        return for_each_borrowed_f64(tuple, observe);
     }
     validate_py_sequence(seq)?;
     for item in seq.try_iter()? {
@@ -1243,134 +1264,118 @@ fn for_each_py_f64(
     Ok(())
 }
 
-/// Streams exact Python `bool` elements from a sequence without allocating an
-/// intermediate `Vec<bool>`, using pointer identity against `Py_True`/`Py_False`.
-fn for_each_py_bool(seq: &Bound<'_, PyAny>, mut observe: impl FnMut(bool)) -> PyResult<()> {
-    // SAFETY: GIL is held (`seq` carries `'py`); `Py_True`/`Py_False` return singleton pointers.
-    let (py_true, py_false) = unsafe { (ffi::Py_True(), ffi::Py_False()) };
-    if let Ok(list) = seq.cast_exact::<PyList>() {
-        let len = list.len();
-        for i in 0..len {
-            let Ok(idx) = ffi::Py_ssize_t::try_from(i) else {
-                break;
-            };
-            // SAFETY: `list` is a live `PyList`, GIL is held, and no Python code runs on the loop path.
-            let item = unsafe { ffi::PyList_GetItem(list.as_ptr(), idx) };
-            if std::ptr::eq(item, py_true) {
-                observe(true);
-            } else if std::ptr::eq(item, py_false) {
-                observe(false);
-            } else {
-                observe(list.get_item(i)?.extract::<bool>()?);
-            }
-        }
-        return Ok(());
-    }
-    if let Ok(tuple) = seq.cast_exact::<PyTuple>() {
-        let len = tuple.len();
-        for i in 0..len {
-            let Ok(idx) = ffi::Py_ssize_t::try_from(i) else {
-                break;
-            };
-            // SAFETY: `tuple` is immutable, live, GIL is held, and `i < len`.
-            let item = unsafe { ffi::PyTuple_GetItem(tuple.as_ptr(), idx) };
-            if std::ptr::eq(item, py_true) {
-                observe(true);
-            } else if std::ptr::eq(item, py_false) {
-                observe(false);
-            } else {
-                observe(tuple.get_item(i)?.extract::<bool>()?);
-            }
-        }
-        return Ok(());
-    }
-    validate_py_sequence(seq)?;
-    for item in seq.try_iter()? {
-        let item = item?;
-        let ptr = item.as_ptr();
-        if std::ptr::eq(ptr, py_true) {
-            observe(true);
-        } else if std::ptr::eq(ptr, py_false) {
-            observe(false);
-        } else {
-            observe(item.extract::<bool>()?);
-        }
-    }
-    Ok(())
-}
-
-/// Streams matched `(baseline, challenger)` float pairs from two exact Python `list`s.
-fn for_each_py_list_pair(
-    b_list: &Bound<'_, PyList>,
-    c_list: &Bound<'_, PyList>,
-    mut observe: impl FnMut(f64, f64),
-) -> PyResult<usize> {
+/// Fast path of [`for_each_py_f64`] over an exact `list` or `tuple`.
+fn for_each_borrowed_f64<'py>(
+    seq: &impl BorrowedSeq<'py>,
+    mut observe: impl FnMut(f64) -> Result<(), ReduceError>,
+) -> PyResult<()> {
     let float_type = &raw mut ffi::PyFloat_Type;
-    let mut len = b_list.len();
-    if len != c_list.len() {
-        return Err(PyValueError::new_err(
-            "baseline and challenger must have equal length",
-        ));
-    }
+    let mut len = seq.seq_len();
     let mut i = 0;
     while i < len {
         let Ok(idx) = ffi::Py_ssize_t::try_from(i) else {
             break;
         };
-        // SAFETY: Both lists are live, GIL is held, and `i < len` matches both lengths.
-        let b_item = unsafe { ffi::PyList_GetItem(b_list.as_ptr(), idx) };
-        let c_item = unsafe { ffi::PyList_GetItem(c_list.as_ptr(), idx) };
+        // `i < len == seq.seq_len()`: the length only changes when fallback
+        // extraction runs Python code, after which it is re-read.
+        let val = if let Some(v) = extract_borrowed_f64(seq.borrowed_item(idx), float_type) {
+            v
+        } else {
+            let v = seq.owned_item(i)?.extract::<f64>()?;
+            len = seq.seq_len();
+            v
+        };
+        observe(val).map_err(value_err)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Streams exact Python `bool` elements from a sequence without allocating an
+/// intermediate `Vec<bool>`, using pointer identity against `Py_True`/`Py_False`.
+fn for_each_py_bool(seq: &Bound<'_, PyAny>, mut observe: impl FnMut(bool)) -> PyResult<()> {
+    // SAFETY: GIL is held (`seq` carries `'py`); `Py_True`/`Py_False` return singleton pointers.
+    let singletons = unsafe { (ffi::Py_True(), ffi::Py_False()) };
+    if let Ok(list) = seq.cast_exact::<PyList>() {
+        return for_each_borrowed_bool(list, singletons, observe);
+    }
+    if let Ok(tuple) = seq.cast_exact::<PyTuple>() {
+        return for_each_borrowed_bool(tuple, singletons, observe);
+    }
+    validate_py_sequence(seq)?;
+    for item in seq.try_iter()? {
+        let item = item?;
+        observe(match exact_bool(item.as_ptr(), singletons) {
+            Some(b) => b,
+            None => item.extract::<bool>()?,
+        });
+    }
+    Ok(())
+}
+
+/// Classifies `item` as `True`/`False` by identity against the `(Py_True, Py_False)` singletons.
+#[inline]
+fn exact_bool(
+    item: *mut ffi::PyObject,
+    (py_true, py_false): (*mut ffi::PyObject, *mut ffi::PyObject),
+) -> Option<bool> {
+    if std::ptr::eq(item, py_true) {
+        Some(true)
+    } else if std::ptr::eq(item, py_false) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Fast path of [`for_each_py_bool`] over an exact `list` or `tuple`.
+fn for_each_borrowed_bool<'py>(
+    seq: &impl BorrowedSeq<'py>,
+    singletons: (*mut ffi::PyObject, *mut ffi::PyObject),
+    mut observe: impl FnMut(bool),
+) -> PyResult<()> {
+    for i in 0..seq.seq_len() {
+        let Ok(idx) = ffi::Py_ssize_t::try_from(i) else {
+            break;
+        };
+        // No Python code runs on the identity path, so `i` stays in bounds.
+        observe(match exact_bool(seq.borrowed_item(idx), singletons) {
+            Some(b) => b,
+            None => seq.owned_item(i)?.extract::<bool>()?,
+        });
+    }
+    Ok(())
+}
+
+/// Streams matched `(baseline, challenger)` float pairs from two exact `list`s
+/// or two exact `tuple`s.
+fn for_each_borrowed_pair<'py, S: BorrowedSeq<'py>>(
+    b_seq: &S,
+    c_seq: &S,
+    mut observe: impl FnMut(f64, f64),
+) -> PyResult<usize> {
+    let float_type = &raw mut ffi::PyFloat_Type;
+    let mut len = equal_len(b_seq, c_seq, PAIR_LEN_ERR)?;
+    let mut i = 0;
+    while i < len {
+        let Ok(idx) = ffi::Py_ssize_t::try_from(i) else {
+            break;
+        };
+        // `i < len` matches both current lengths, which only change when
+        // fallback extraction runs Python code, after which they are re-read.
         let (b_val, c_val) = if let (Some(b), Some(c)) = (
-            extract_borrowed_f64(b_item, float_type),
-            extract_borrowed_f64(c_item, float_type),
+            extract_borrowed_f64(b_seq.borrowed_item(idx), float_type),
+            extract_borrowed_f64(c_seq.borrowed_item(idx), float_type),
         ) {
             (b, c)
         } else {
-            let b = b_list.get_item(i)?.extract::<f64>()?;
-            let c = c_list.get_item(i)?.extract::<f64>()?;
-            len = b_list.len();
-            if len != c_list.len() {
-                return Err(PyValueError::new_err(
-                    "baseline and challenger must have equal length",
-                ));
-            }
+            let b = b_seq.owned_item(i)?.extract::<f64>()?;
+            let c = c_seq.owned_item(i)?.extract::<f64>()?;
+            len = equal_len(b_seq, c_seq, PAIR_LEN_ERR)?;
             (b, c)
         };
         observe(b_val, c_val);
         i += 1;
-    }
-    Ok(len)
-}
-
-/// Streams matched `(baseline, challenger)` float pairs from two exact Python `tuple`s.
-fn for_each_py_tuple_pair(
-    b_tup: &Bound<'_, PyTuple>,
-    c_tup: &Bound<'_, PyTuple>,
-    mut observe: impl FnMut(f64, f64),
-) -> PyResult<usize> {
-    let float_type = &raw mut ffi::PyFloat_Type;
-    let len = b_tup.len();
-    if len != c_tup.len() {
-        return Err(PyValueError::new_err(
-            "baseline and challenger must have equal length",
-        ));
-    }
-    for i in 0..len {
-        let Ok(idx) = ffi::Py_ssize_t::try_from(i) else {
-            break;
-        };
-        // SAFETY: Tuples are immutable and live while GIL is held, and `i < len`.
-        let b_item = unsafe { ffi::PyTuple_GetItem(b_tup.as_ptr(), idx) };
-        let c_item = unsafe { ffi::PyTuple_GetItem(c_tup.as_ptr(), idx) };
-        let b_val = match extract_borrowed_f64(b_item, float_type) {
-            Some(v) => v,
-            None => b_tup.get_item(i)?.extract::<f64>()?,
-        };
-        let c_val = match extract_borrowed_f64(c_item, float_type) {
-            Some(v) => v,
-            None => c_tup.get_item(i)?.extract::<f64>()?,
-        };
-        observe(b_val, c_val);
     }
     Ok(len)
 }
@@ -1386,13 +1391,13 @@ fn for_each_py_f64_pair(
         baseline.cast_exact::<PyList>(),
         challenger.cast_exact::<PyList>(),
     ) {
-        return for_each_py_list_pair(b_list, c_list, observe);
+        return for_each_borrowed_pair(b_list, c_list, observe);
     }
     if let (Ok(b_tup), Ok(c_tup)) = (
         baseline.cast_exact::<PyTuple>(),
         challenger.cast_exact::<PyTuple>(),
     ) {
-        return for_each_py_tuple_pair(b_tup, c_tup, observe);
+        return for_each_borrowed_pair(b_tup, c_tup, observe);
     }
     validate_py_sequence(baseline)?;
     validate_py_sequence(challenger)?;
@@ -1406,11 +1411,7 @@ fn for_each_py_f64_pair(
                 count += 1;
             }
             (None, None) => return Ok(count),
-            _ => {
-                return Err(PyValueError::new_err(
-                    "baseline and challenger must have equal length",
-                ));
-            }
+            _ => return Err(PyValueError::new_err(PAIR_LEN_ERR)),
         }
     }
 }
@@ -1828,6 +1829,13 @@ fn extract_borrowed_i64(
     }
 }
 
+const TELL_LEN_ERR: &str = "points and scores must have equal length";
+
+/// Error for a point whose coordinate count does not match the optimizer.
+fn coord_count_err(expected: usize, got: impl fmt::Display) -> PyErr {
+    PyValueError::new_err(format!("expected {expected} coordinates, got {got}"))
+}
+
 /// Mixed continuous/circular/integer/categorical cross-entropy optimizer.
 #[pyclass(name = "MixedCrossEntropyOptimizer")]
 struct PyMixedCrossEntropyOptimizer {
@@ -1878,19 +1886,17 @@ impl PyMixedCrossEntropyOptimizer {
         }
     }
 
-    /// Fast-path extraction from an exact Python `list` without allocating a
-    /// temporary `Vec<Bound<PyAny>>` or bumping element refcounts.
-    fn py_list_to_point(
+    /// Fast-path extraction from an exact `list` or `tuple` without allocating
+    /// a temporary `Vec<Bound<PyAny>>` or bumping element refcounts.
+    fn borrowed_seq_to_point<'py>(
         &self,
-        py: Python<'_>,
-        list: &Bound<'_, PyList>,
+        py: Python<'py>,
+        seq: &impl BorrowedSeq<'py>,
     ) -> PyResult<Vec<MixedValue>> {
         let expected = self.kinds.len();
-        let len = list.len();
+        let mut len = seq.seq_len();
         if len != expected {
-            return Err(PyValueError::new_err(format!(
-                "expected {expected} coordinates, got {len}"
-            )));
+            return Err(coord_count_err(expected, len));
         }
         let float_type = &raw mut ffi::PyFloat_Type;
         let long_type = &raw mut ffi::PyLong_Type;
@@ -1899,21 +1905,20 @@ impl PyMixedCrossEntropyOptimizer {
             let Ok(idx) = ffi::Py_ssize_t::try_from(i) else {
                 break;
             };
-            // SAFETY: `list` is live, GIL is held; length checked before loop and on fallback.
-            let item = if i < list.len() {
-                unsafe { ffi::PyList_GetItem(list.as_ptr(), idx) }
-            } else {
-                return Err(PyValueError::new_err(format!(
-                    "expected {expected} coordinates, got {}",
-                    list.len()
-                )));
-            };
+            // The length only changes when fallback extraction runs Python
+            // code, after which it is re-read and checked here.
+            if i >= len {
+                return Err(coord_count_err(expected, len));
+            }
+            let item = seq.borrowed_item(idx);
             let val = if let Some(v) =
                 Self::extract_borrowed_coord(py, item, spec, float_type, long_type)?
             {
                 v
             } else {
-                Self::extract_coord(&list.get_item(i)?, spec)?
+                let v = Self::extract_coord(&seq.owned_item(i)?, spec)?;
+                len = seq.seq_len();
+                v
             };
             out.push(val);
         }
@@ -1923,35 +1928,10 @@ impl PyMixedCrossEntropyOptimizer {
     /// Converts a Python sequence into a `Vec<MixedValue>` matching `self.kinds`.
     fn py_to_point(&self, py: Python<'_>, seq: &Bound<'_, PyAny>) -> PyResult<Vec<MixedValue>> {
         if let Ok(list) = seq.cast_exact::<PyList>() {
-            return self.py_list_to_point(py, list);
+            return self.borrowed_seq_to_point(py, list);
         }
         if let Ok(tuple) = seq.cast_exact::<PyTuple>() {
-            let expected = self.kinds.len();
-            let len = tuple.len();
-            if len != expected {
-                return Err(PyValueError::new_err(format!(
-                    "expected {expected} coordinates, got {len}"
-                )));
-            }
-            let float_type = &raw mut ffi::PyFloat_Type;
-            let long_type = &raw mut ffi::PyLong_Type;
-            let mut out = Vec::with_capacity(expected);
-            for (i, &spec) in self.kinds.iter().enumerate() {
-                let Ok(idx) = ffi::Py_ssize_t::try_from(i) else {
-                    break;
-                };
-                // SAFETY: `tuple` is immutable and live while GIL is held, and `i < len`.
-                let item = unsafe { ffi::PyTuple_GetItem(tuple.as_ptr(), idx) };
-                let val = if let Some(v) =
-                    Self::extract_borrowed_coord(py, item, spec, float_type, long_type)?
-                {
-                    v
-                } else {
-                    Self::extract_coord(&tuple.get_item(i)?, spec)?
-                };
-                out.push(val);
-            }
-            return Ok(out);
+            return self.borrowed_seq_to_point(py, tuple);
         }
         validate_py_sequence(seq)?;
         let expected = self.kinds.len();
@@ -1965,11 +1945,43 @@ impl PyMixedCrossEntropyOptimizer {
             count += 1;
         }
         if count != expected {
-            return Err(PyValueError::new_err(format!(
-                "expected {expected} coordinates, got {count}"
-            )));
+            return Err(coord_count_err(expected, count));
         }
         Ok(out)
+    }
+
+    /// Extracts a point from a borrowed exact `list` of exact `float`/`int`
+    /// coordinates, returning `Ok(None)` when generic extraction is needed.
+    fn borrowed_list_point(
+        &self,
+        py: Python<'_>,
+        pt_ptr: *mut ffi::PyObject,
+    ) -> PyResult<Option<Vec<MixedValue>>> {
+        // SAFETY: `pt_ptr` is a valid borrowed `PyObject` from a live list.
+        if unsafe { ffi::Py_TYPE(pt_ptr) } != &raw mut ffi::PyList_Type {
+            return Ok(None);
+        }
+        let expected = self.kinds.len();
+        // SAFETY: `pt_ptr` is an exact `PyList`.
+        let inner_len = unsafe { ffi::PyList_Size(pt_ptr) };
+        if usize::try_from(inner_len) != Ok(expected) {
+            return Err(coord_count_err(expected, inner_len));
+        }
+        let float_type = &raw mut ffi::PyFloat_Type;
+        let long_type = &raw mut ffi::PyLong_Type;
+        let mut coords = Vec::with_capacity(expected);
+        for (j, &spec) in self.kinds.iter().enumerate() {
+            let Ok(j_idx) = ffi::Py_ssize_t::try_from(j) else {
+                break;
+            };
+            // SAFETY: `pt_ptr` is a live `PyList` of length `expected` and no Python code ran.
+            let c_ptr = unsafe { ffi::PyList_GetItem(pt_ptr, j_idx) };
+            match Self::extract_borrowed_coord(py, c_ptr, spec, float_type, long_type)? {
+                Some(val) => coords.push(val),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(coords))
     }
 
     /// Fast-path extraction of `tell(points, scores)` when both inputs are exact `list`s.
@@ -1979,88 +1991,32 @@ impl PyMixedCrossEntropyOptimizer {
         pts_list: &Bound<'_, PyList>,
         sc_list: &Bound<'_, PyList>,
     ) -> PyResult<Vec<MixedCrossEntropySample>> {
-        let mut len = pts_list.len();
-        if len != sc_list.len() {
-            return Err(PyValueError::new_err(
-                "points and scores must have equal length",
-            ));
-        }
+        let mut len = equal_len(pts_list, sc_list, TELL_LEN_ERR)?;
         let float_type = &raw mut ffi::PyFloat_Type;
-        let long_type = &raw mut ffi::PyLong_Type;
-        let list_type = &raw mut ffi::PyList_Type;
-        let expected = self.kinds.len();
         let mut samples = Vec::with_capacity(len);
         let mut i = 0;
         while i < len {
             let Ok(idx) = ffi::Py_ssize_t::try_from(i) else {
                 break;
             };
-            // SAFETY: `sc_list` is live, GIL is held, and `i < len == sc_list.len()`.
-            let sc_ptr = unsafe { ffi::PyList_GetItem(sc_list.as_ptr(), idx) };
-            let score = if let Some(v) = extract_borrowed_f64(sc_ptr, float_type) {
-                v
-            } else {
-                let v = sc_list.get_item(i)?.extract::<f64>()?;
-                len = pts_list.len();
-                if len != sc_list.len() {
-                    return Err(PyValueError::new_err(
-                        "points and scores must have equal length",
-                    ));
-                }
-                if i >= len {
-                    break;
-                }
-                v
-            };
-            // SAFETY: `pts_list` is live, GIL is held, and `i < len == pts_list.len()`.
-            let pt_ptr = unsafe { ffi::PyList_GetItem(pts_list.as_ptr(), idx) };
-            // Fast path when inner point is also an exact `PyList` of primitive floats/ints.
-            // SAFETY: `pt_ptr` is a valid borrowed `PyObject` from `pts_list`.
-            let pt = if unsafe { ffi::Py_TYPE(pt_ptr) } == list_type {
-                // SAFETY: `pt_ptr` is an exact `PyList`.
-                let inner_len = unsafe { ffi::PyList_Size(pt_ptr) };
-                if usize::try_from(inner_len) != Ok(expected) {
-                    return Err(PyValueError::new_err(format!(
-                        "expected {expected} coordinates, got {inner_len}"
-                    )));
-                }
-                let mut coords = Vec::with_capacity(expected);
-                let mut fallback_needed = false;
-                for (j, &spec) in self.kinds.iter().enumerate() {
-                    let Ok(j_idx) = ffi::Py_ssize_t::try_from(j) else {
-                        break;
-                    };
-                    // SAFETY: `pt_ptr` is a live `PyList` of length `expected` and no Python code ran.
-                    let c_ptr = unsafe { ffi::PyList_GetItem(pt_ptr, j_idx) };
-                    if let Some(val) =
-                        Self::extract_borrowed_coord(py, c_ptr, spec, float_type, long_type)?
-                    {
-                        coords.push(val);
-                    } else {
-                        fallback_needed = true;
-                        break;
-                    }
-                }
-                if fallback_needed {
-                    let pt = self.py_to_point(py, &pts_list.get_item(i)?)?;
-                    len = pts_list.len();
-                    if len != sc_list.len() {
-                        return Err(PyValueError::new_err(
-                            "points and scores must have equal length",
-                        ));
-                    }
-                    pt
+            // `i < len` matches both current lengths, which only change when
+            // fallback extraction runs Python code, after which they are re-read.
+            let score =
+                if let Some(v) = extract_borrowed_f64(sc_list.borrowed_item(idx), float_type) {
+                    v
                 } else {
-                    coords
-                }
+                    let v = sc_list.get_item(i)?.extract::<f64>()?;
+                    len = equal_len(pts_list, sc_list, TELL_LEN_ERR)?;
+                    if i >= len {
+                        break;
+                    }
+                    v
+                };
+            let pt = if let Some(pt) = self.borrowed_list_point(py, pts_list.borrowed_item(idx))? {
+                pt
             } else {
                 let pt = self.py_to_point(py, &pts_list.get_item(i)?)?;
-                len = pts_list.len();
-                if len != sc_list.len() {
-                    return Err(PyValueError::new_err(
-                        "points and scores must have equal length",
-                    ));
-                }
+                len = equal_len(pts_list, sc_list, TELL_LEN_ERR)?;
                 pt
             };
             samples.push(MixedCrossEntropySample::new(pt, score));
@@ -2132,11 +2088,7 @@ impl PyMixedCrossEntropyOptimizer {
                         out.push(MixedCrossEntropySample::new(pt, score));
                     }
                     (None, None) => break,
-                    _ => {
-                        return Err(PyValueError::new_err(
-                            "points and scores must have equal length",
-                        ));
-                    }
+                    _ => return Err(PyValueError::new_err(TELL_LEN_ERR)),
                 }
             }
             out
