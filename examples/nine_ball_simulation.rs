@@ -48,6 +48,24 @@ struct NineBallPlayer {
 }
 
 impl NineBallPlayer {
+    /// Creates a scoreless player who hands the table to `opponent_name`.
+    fn new(
+        rules: Rules,
+        winning_threshold: u8,
+        luck_chance: f32,
+        run_out_distribution: &Arc<WeightedIndex<usize>>,
+        opponent_name: &str,
+    ) -> Self {
+        Self {
+            rules,
+            luck_chance,
+            run_out_distribution: Arc::clone(run_out_distribution),
+            winning_threshold,
+            score: 0,
+            opponent_name: opponent_name.to_owned(),
+        }
+    }
+
     /// Whether this player's score reached the match threshold.
     const fn has_won(&self) -> bool {
         self.score >= self.winning_threshold
@@ -58,11 +76,10 @@ impl NineBallPlayer {
 impl Agent<u8> for NineBallPlayer {
     fn on_message(&mut self, ctx: &mut AgentContext<'_, u8>, msg: &Message<u8>) {
         let mut rng = ctx.rng();
-        let mut balls_to_run = self.run_out_distribution.sample(&mut rng);
+        let balls_to_run = self.run_out_distribution.sample(&mut rng);
         let mut ball = msg.payload;
 
-        while balls_to_run > 0 {
-            balls_to_run -= 1;
+        for _ in 0..balls_to_run {
             self.score += self.rules.points_for(ball);
             ball = if ball == 9 { 1 } else { ball + 1 };
         }
@@ -93,22 +110,8 @@ fn simulate_match(
     seed: u64,
 ) -> bool {
     let winning_threshold = rules.winning_threshold();
-    let alice = NineBallPlayer {
-        rules,
-        luck_chance: 0.0,
-        score: 0,
-        winning_threshold,
-        run_out_distribution: Arc::clone(alice_dist),
-        opponent_name: "john".to_string(),
-    };
-    let john = NineBallPlayer {
-        rules,
-        luck_chance,
-        score: 0,
-        winning_threshold,
-        run_out_distribution: Arc::clone(john_dist),
-        opponent_name: "alice".to_string(),
-    };
+    let alice = NineBallPlayer::new(rules, winning_threshold, 0.0, alice_dist, "john");
+    let john = NineBallPlayer::new(rules, winning_threshold, luck_chance, john_dist, "alice");
 
     let opening = |player| (player == starting_player).then(|| Message::new(0, 1));
     let mut sim = Simulation::builder(Halt::when(|s: &Simulation<u8>| {
@@ -163,14 +166,13 @@ fn run_sweep(
 }
 
 fn main() {
-    let alice_dist = Arc::new(
-        WeightedIndex::new([5, 10, 20, 20, 18, 12, 5, 4, 3, 2])
-            .unwrap_or_else(|error| panic!("valid weights: {error}")),
-    );
-    let john_dist = Arc::new(
-        WeightedIndex::new([6, 11, 18, 18, 15, 9, 3, 2, 2, 1])
-            .unwrap_or_else(|error| panic!("valid weights: {error}")),
-    );
+    let weights = |weights: [usize; 10]| {
+        Arc::new(
+            WeightedIndex::new(weights).unwrap_or_else(|error| panic!("valid weights: {error}")),
+        )
+    };
+    let alice_dist = weights([5, 10, 20, 20, 18, 12, 5, 4, 3, 2]);
+    let john_dist = weights([6, 11, 18, 18, 15, 9, 3, 2, 2, 1]);
 
     run_sweep("APA 9-ball", Rules::Apa, &alice_dist, &john_dist);
     run_sweep("Normal 9-ball", Rules::Standard, &alice_dist, &john_dist);
@@ -190,14 +192,13 @@ mod tests {
         for (rules, winning_threshold) in [(Rules::Standard, 1), (Rules::Apa, 9)] {
             let player = AgentInitializer::reactive(
                 "player",
-                NineBallPlayer {
+                NineBallPlayer::new(
                     rules,
-                    luck_chance: 0.0,
-                    run_out_distribution: Arc::clone(&run_out_distribution),
                     winning_threshold,
-                    score: 0,
-                    opponent_name: "opponent".to_string(),
-                },
+                    0.0,
+                    &run_out_distribution,
+                    "opponent",
+                ),
             );
             let mut simulation = Simulation::builder(Halt::AtTime(2))
                 .agent(player.initial_queue([Message::new(0, 2)]))
@@ -205,17 +206,15 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{error}"));
             simulation.run();
 
-            let won = simulation
-                .find_by_name("player")
+            let player = simulation.find_by_name("player");
+            let won = player
                 .and_then(|agent| agent.downcast_ref::<NineBallPlayer>())
                 .map(NineBallPlayer::has_won);
             assert_eq!(Some(true), won);
             assert_eq!(1, simulation.time());
             assert_eq!(
                 Some(0),
-                simulation
-                    .find_by_name("player")
-                    .map(simul::agent::SimulationAgent::produced_count)
+                player.map(simul::agent::SimulationAgent::produced_count)
             );
         }
     }
