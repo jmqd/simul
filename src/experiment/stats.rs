@@ -1467,23 +1467,18 @@ mod tests {
         })
         .expect("serial run");
 
-        let (c0_records, c1_records) = records.split_at(20);
-        let c0 = aggregate_quantiles(
-            c0_records,
-            |&v| v,
-            FailurePolicy::RejectCandidate,
-            NonFinitePolicy::RejectCandidate,
-        )
-        .expect("c0")
-        .statistics;
-        let c1 = aggregate_quantiles(
-            c1_records,
-            |&v| v,
-            FailurePolicy::RejectCandidate,
-            NonFinitePolicy::RejectCandidate,
-        )
-        .expect("c1")
-        .statistics;
+        let quantiles = |records: &[TrialRecord<f64, ()>]| {
+            aggregate_quantiles(
+                records,
+                |&v| v,
+                FailurePolicy::RejectCandidate,
+                NonFinitePolicy::RejectCandidate,
+            )
+            .expect("quantiles")
+            .statistics
+        };
+        let (c0, c1) = records.split_at(20);
+        let (c0, c1) = (quantiles(c0), quantiles(c1));
 
         let candidates = [(CandidateId::new(0), c0), (CandidateId::new(1), c1)];
         let (p99_winner, _) =
@@ -1564,41 +1559,33 @@ mod tests {
     #[test]
     fn paired_comparison_rejects_mismatched_and_invalid_inputs() {
         let seed = MasterSeed::from_u64(5);
-        let a = run_serial(
-            seed,
-            FixedReplications::new(3, 1).trials(CandidateId::new(0), ()),
-            |(), ctx| Ok::<f64, ()>(f64::from(ctx.key().replication().value())),
-        )
-        .expect("a");
-        let b = run_serial(
-            seed,
-            FixedReplications::new(2, 1).trials(CandidateId::new(1), ()),
-            |(), ctx| Ok::<f64, ()>(f64::from(ctx.key().replication().value())),
-        )
-        .expect("b");
+        let run = |replications, candidate| {
+            run_serial(
+                seed,
+                FixedReplications::new(replications, 1).trials(CandidateId::new(candidate), ()),
+                |(), ctx| Ok::<f64, ()>(f64::from(ctx.key().replication().value())),
+            )
+            .expect("serial run")
+        };
+        let compare = |a: &[TrialRecord<f64, ()>], b: &[TrialRecord<f64, ()>]| {
+            compare_paired_scalar(
+                a,
+                b,
+                |&v| v,
+                FailurePolicy::RejectCandidate,
+                NonFinitePolicy::RejectCandidate,
+            )
+        };
+        let (a, b) = (run(3, 0), run(2, 1));
 
-        let err = compare_paired_scalar(
-            &a,
-            &b,
-            |&v| v,
-            FailurePolicy::RejectCandidate,
-            NonFinitePolicy::RejectCandidate,
-        )
-        .expect_err("unmatched replication must fail");
+        let err = compare(&a, &b).expect_err("unmatched replication must fail");
         assert_eq!(
             PairedCompareError::UnmatchedReplication(ReplicationId::new(2)),
             err
         );
         assert_ne!("", err.to_string());
 
-        let empty_err = compare_paired_scalar::<f64, ()>(
-            &[],
-            &b,
-            |&v| v,
-            FailurePolicy::RejectCandidate,
-            NonFinitePolicy::RejectCandidate,
-        )
-        .expect_err("empty must fail");
+        let empty_err = compare(&[], &b).expect_err("empty must fail");
         assert_eq!(PairedCompareError::Empty, empty_err);
     }
 }
