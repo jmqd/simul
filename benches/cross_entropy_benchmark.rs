@@ -1,6 +1,9 @@
 use std::hint::black_box;
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::measurement::WallTime;
+use criterion::{
+    BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+};
 use rand::{RngExt as _, SeedableRng as _};
 use simul::experiment::{
     CrossEntropyConfig, CrossEntropyDimension, CrossEntropyOptimizer, CrossEntropySample,
@@ -159,55 +162,27 @@ fn run_annealing_search() -> f64 {
     result.as_ref().map_or(f64::NAN, objective)
 }
 
+/// Registers both one-generation benchmarks for a compile-time population size.
+fn bench_generation<const POPULATION: usize>(group: &mut BenchmarkGroup<'_, WallTime>) {
+    let population = POPULATION as u64;
+    group.throughput(Throughput::Elements(population));
+    group.bench_function(
+        BenchmarkId::new("ask_quadratic_tell", population),
+        |bench| bench.iter(|| black_box(run_generation::<POPULATION>())),
+    );
+    group.bench_function(
+        BenchmarkId::new("ask_callback_quadratic_tell", population),
+        |bench| bench.iter(|| black_box(run_callback_generation::<POPULATION>())),
+    );
+}
+
 /// Measures optimizer overhead independent of simulation cost.
 fn cross_entropy_generation_benchmarks(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("cross_entropy_generation");
-    for population in [12_u64, 24, 96, 512] {
-        group.throughput(Throughput::Elements(population));
-        match population {
-            12 => {
-                group.bench_function(
-                    BenchmarkId::new("ask_quadratic_tell", population),
-                    |bench| bench.iter(|| black_box(run_generation::<12>())),
-                );
-                group.bench_function(
-                    BenchmarkId::new("ask_callback_quadratic_tell", population),
-                    |bench| bench.iter(|| black_box(run_callback_generation::<12>())),
-                )
-            }
-            24 => {
-                group.bench_function(
-                    BenchmarkId::new("ask_quadratic_tell", population),
-                    |bench| bench.iter(|| black_box(run_generation::<24>())),
-                );
-                group.bench_function(
-                    BenchmarkId::new("ask_callback_quadratic_tell", population),
-                    |bench| bench.iter(|| black_box(run_callback_generation::<24>())),
-                )
-            }
-            96 => {
-                group.bench_function(
-                    BenchmarkId::new("ask_quadratic_tell", population),
-                    |bench| bench.iter(|| black_box(run_generation::<96>())),
-                );
-                group.bench_function(
-                    BenchmarkId::new("ask_callback_quadratic_tell", population),
-                    |bench| bench.iter(|| black_box(run_callback_generation::<96>())),
-                )
-            }
-            512 => {
-                group.bench_function(
-                    BenchmarkId::new("ask_quadratic_tell", population),
-                    |bench| bench.iter(|| black_box(run_generation::<512>())),
-                );
-                group.bench_function(
-                    BenchmarkId::new("ask_callback_quadratic_tell", population),
-                    |bench| bench.iter(|| black_box(run_callback_generation::<512>())),
-                )
-            }
-            _ => panic!("unregistered benchmark population"),
-        };
-    }
+    bench_generation::<12>(&mut group);
+    bench_generation::<24>(&mut group);
+    bench_generation::<96>(&mut group);
+    bench_generation::<512>(&mut group);
     group.finish();
 }
 
