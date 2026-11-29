@@ -892,46 +892,40 @@ fn build_dim_state(
             initial_mean,
             initial_std,
             min_std,
-        } => {
-            let (mean, std, min_std) = normalize_span_gaussian(
-                lower,
-                upper,
-                false,
-                initial_mean,
-                initial_std,
-                min_std,
-                dimension,
-            )?;
-            Ok(DimState::Continuous {
-                lower,
-                upper,
-                mean,
-                std,
-                min_std,
-            })
         }
-        MixedDimension::Circular {
+        | MixedDimension::Circular {
             lower,
             upper,
             initial_mean,
             initial_std,
             min_std,
         } => {
+            let circular = matches!(spec, MixedDimension::Circular { .. });
             let (mean, std, min_std) = normalize_span_gaussian(
                 lower,
                 upper,
-                true,
+                circular,
                 initial_mean,
                 initial_std,
                 min_std,
                 dimension,
             )?;
-            Ok(DimState::Circular {
-                lower,
-                upper,
-                mean,
-                std,
-                min_std,
+            Ok(if circular {
+                DimState::Circular {
+                    lower,
+                    upper,
+                    mean,
+                    std,
+                    min_std,
+                }
+            } else {
+                DimState::Continuous {
+                    lower,
+                    upper,
+                    mean,
+                    std,
+                    min_std,
+                }
             })
         }
         MixedDimension::Categorical {
