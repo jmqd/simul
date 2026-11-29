@@ -650,6 +650,8 @@ impl Agent<PyPayload> for PyCustomAgent {
 #[pyclass(name = "RunOutcome")]
 #[derive(Clone)]
 struct PyRunOutcome {
+    /// Outcome kind (`"halted"`, `"interrupted"`, `"paused_at_time"`, or `"yielded"`).
+    #[pyo3(get)]
     kind: &'static str,
     #[pyo3(get)]
     agent_id: Option<u32>,
@@ -659,77 +661,64 @@ struct PyRunOutcome {
     reason: Option<String>,
 }
 
-#[pymethods]
-impl PyRunOutcome {
-    /// Outcome kind (`"halted"`, `"interrupted"`, `"paused_at_time"`, or `"yielded"`).
-    #[getter]
-    fn kind(&self) -> &'static str {
-        self.kind
-    }
-}
-
 impl From<RunOutcome> for PyRunOutcome {
     fn from(outcome: RunOutcome) -> Self {
-        match outcome {
-            RunOutcome::Halted => Self {
-                kind: "halted",
-                agent_id: None,
-                tag: None,
-                reason: None,
-            },
-            RunOutcome::Interrupted(reason) => Self {
-                kind: "interrupted",
-                agent_id: None,
-                tag: None,
-                reason: Some(reason),
-            },
-            RunOutcome::PausedAtTime => Self {
-                kind: "paused_at_time",
-                agent_id: None,
-                tag: None,
-                reason: None,
-            },
-            RunOutcome::Yielded { agent, tag } => Self {
-                kind: "yielded",
-                agent_id: Some(u32::try_from(agent.index()).unwrap_or(u32::MAX)),
-                tag: Some(tag),
-                reason: None,
-            },
+        let (kind, agent_id, tag, reason) = match outcome {
+            RunOutcome::Halted => ("halted", None, None, None),
+            RunOutcome::Interrupted(reason) => ("interrupted", None, None, Some(reason)),
+            RunOutcome::PausedAtTime => ("paused_at_time", None, None, None),
+            RunOutcome::Yielded { agent, tag } => (
+                "yielded",
+                Some(u32::try_from(agent.index()).unwrap_or(u32::MAX)),
+                Some(tag),
+                None,
+            ),
+        };
+        Self {
+            kind,
+            agent_id,
+            tag,
+            reason,
         }
     }
 }
 
 /// Configuration for a pending agent added before building `PySimulation`.
-enum PendingAgentSpec {
+struct PendingAgentSpec {
+    name: String,
+    asleep_until: Option<u64>,
+    kind: PendingAgentKind,
+}
+
+/// Kind-specific configuration of a [`PendingAgentSpec`].
+enum PendingAgentKind {
     PeriodicProducer {
-        name: String,
         period: u64,
         target: String,
-        asleep_until: Option<u64>,
     },
     PeriodicConsumer {
-        name: String,
         period: u64,
-        asleep_until: Option<u64>,
     },
     GeometricProducer {
-        name: String,
         mean_gap: f64,
         target: String,
-        asleep_until: Option<u64>,
     },
     GeometricConsumer {
-        name: String,
         mean_gap: f64,
-        asleep_until: Option<u64>,
     },
     Custom {
-        name: String,
         obj: Py<PyAny>,
         proactive: bool,
         drain_all: bool,
-        asleep_until: Option<u64>,
     },
+}
+
+/// Validates a geometric agent's mean inter-event gap.
+fn checked_mean_gap(mean_gap: f64) -> PyResult<f64> {
+    if !mean_gap.is_finite() || mean_gap < 1.0 {
+        return Err(PyValueError::new_err("mean_gap must be finite and >= 1.0"));
+    }
+    Ok(mean_gap)
 }
 
 /// Discrete-event simulation exposed to Python, supporting custom Python
@@ -754,65 +743,26 @@ fn build_agent_initializer(
     seed_slot: &Arc<AtomicU64>,
     error_slot: &Arc<Mutex<Option<PyErr>>>,
 ) -> PyResult<AgentInitializer<PyPayload>> {
-    let init = match spec {
-        PendingAgentSpec::PeriodicProducer {
-            name,
-            period,
-            target,
-            asleep_until,
-        } => {
-            let mut i = periodic_producer(name, period, target);
-            if let Some(t) = asleep_until {
-                i = i.asleep_until(t);
-            }
-            i
+    let PendingAgentSpec {
+        name,
+        asleep_until,
+        kind,
+    } = spec;
+    let mut init = match kind {
+        PendingAgentKind::PeriodicProducer { period, target } => {
+            periodic_producer(name, period, target)
         }
-        PendingAgentSpec::PeriodicConsumer {
-            name,
-            period,
-            asleep_until,
-        } => {
-            let mut i = periodic_consumer(name, period);
-            if let Some(t) = asleep_until {
-                i = i.asleep_until(t);
-            }
-            i
+        PendingAgentKind::PeriodicConsumer { period } => periodic_consumer(name, period),
+        PendingAgentKind::GeometricProducer { mean_gap, target } => {
+            geometric_producer(name, checked_mean_gap(mean_gap)?, target)
         }
-        PendingAgentSpec::GeometricProducer {
-            name,
-            mean_gap,
-            target,
-            asleep_until,
-        } => {
-            if !mean_gap.is_finite() || mean_gap < 1.0 {
-                return Err(PyValueError::new_err("mean_gap must be finite and >= 1.0"));
-            }
-            let mut i = geometric_producer(name, mean_gap, target);
-            if let Some(t) = asleep_until {
-                i = i.asleep_until(t);
-            }
-            i
+        PendingAgentKind::GeometricConsumer { mean_gap } => {
+            geometric_consumer(name, checked_mean_gap(mean_gap)?)
         }
-        PendingAgentSpec::GeometricConsumer {
-            name,
-            mean_gap,
-            asleep_until,
-        } => {
-            if !mean_gap.is_finite() || mean_gap < 1.0 {
-                return Err(PyValueError::new_err("mean_gap must be finite and >= 1.0"));
-            }
-            let mut i = geometric_consumer(name, mean_gap);
-            if let Some(t) = asleep_until {
-                i = i.asleep_until(t);
-            }
-            i
-        }
-        PendingAgentSpec::Custom {
-            name,
+        PendingAgentKind::Custom {
             obj,
             proactive,
             drain_all,
-            asleep_until,
         } => {
             let custom = PyCustomAgent {
                 obj,
@@ -832,25 +782,23 @@ fn build_agent_initializer(
                 reusable_msg_args: None,
                 actions_buf: Vec::new(),
             };
-            let mut i = if proactive {
+            let init = if proactive {
                 AgentInitializer::proactive(name, custom)
             } else {
                 AgentInitializer::reactive(name, custom)
             };
             if drain_all {
-                i = i.drain_messages(MessageDrain::All);
+                init.drain_messages(MessageDrain::All)
+            } else {
+                init
             }
-            if let Some(t) = asleep_until {
-                i = i.asleep_until(t);
-            }
-            i
         }
     };
+    if let Some(t) = asleep_until {
+        init = init.asleep_until(t);
+    }
     Ok(init)
 }
-
-/// Borrowed simulation agents paired with their cached Python `str` names.
-type AgentsWithNames<'a> = (&'a [SimulationAgent<PyPayload>], &'a [Py<PyString>]);
 
 impl PySimulation {
     /// Materializes the underlying Rust `Simulation` on first run or inspection.
@@ -859,14 +807,7 @@ impl PySimulation {
             let halt = self.halt_time.map_or(Halt::Never, Halt::AtTime);
             let mut peer_ids = FxHashMap::default();
             for (index, spec) in self.pending.iter().enumerate() {
-                let name = match spec {
-                    PendingAgentSpec::PeriodicProducer { name, .. }
-                    | PendingAgentSpec::PeriodicConsumer { name, .. }
-                    | PendingAgentSpec::GeometricProducer { name, .. }
-                    | PendingAgentSpec::GeometricConsumer { name, .. }
-                    | PendingAgentSpec::Custom { name, .. } => name.clone(),
-                };
-                peer_ids.insert(name, u32::try_from(index).unwrap_or(u32::MAX));
+                peer_ids.insert(spec.name.clone(), u32::try_from(index).unwrap_or(u32::MAX));
             }
             let peer_ids = Arc::new(peer_ids);
             let seed_slot = Arc::new(AtomicU64::new(self.seed));
@@ -903,17 +844,40 @@ impl PySimulation {
 
     /// Re-raises any Python exception captured during agent callbacks.
     fn take_callback_error(&self) -> PyResult<()> {
-        if let Ok(mut guard) = self.error_slot.lock() {
-            if let Some(err) = guard.take() {
-                return Err(err);
-            }
+        self.error_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .map_or(Ok(()), Err)
+    }
+
+    /// Queues an agent for construction when the simulation is first built.
+    fn push_pending(
+        &mut self,
+        name: String,
+        asleep_until: Option<u64>,
+        kind: PendingAgentKind,
+    ) -> PyResult<()> {
+        if self.built.is_some() {
+            return Err(PyRuntimeError::new_err(
+                "cannot add agents after the simulation has started",
+            ));
         }
+        self.pending.push(PendingAgentSpec {
+            name,
+            asleep_until,
+            kind,
+        });
         Ok(())
     }
 
-    /// Ensures the simulation is built and returns the agent slice paired with
-    /// cached Python `str` keys for direct statistics dictionary population.
-    fn agents_with_py_names(&mut self, py: Python<'_>) -> PyResult<AgentsWithNames<'_>> {
+    /// Builds a `{agent name: value}` dict over agents for which `value`
+    /// returns `Some`, reusing cached Python `str` keys.
+    fn agent_dict<'py, V: IntoPyObject<'py>>(
+        &mut self,
+        py: Python<'py>,
+        value: impl Fn(&SimulationAgent<PyPayload>) -> Option<V>,
+    ) -> PyResult<Py<PyDict>> {
         let _ = self.ensure_built()?;
         let sim = self
             .built
@@ -925,7 +889,13 @@ impl PySimulation {
                 .map(|agent| PyString::new(py, agent.name()).unbind())
                 .collect()
         });
-        Ok((sim.agents(), names.as_slice()))
+        let dict = PyDict::new(py);
+        for (name, agent) in names.iter().zip(sim.agents()) {
+            if let Some(v) = value(agent) {
+                dict.set_item(name.bind(py), v)?;
+            }
+        }
+        Ok(dict.unbind())
     }
 }
 
@@ -957,18 +927,8 @@ impl PySimulation {
         target: String,
         asleep_until: Option<u64>,
     ) -> PyResult<()> {
-        if self.built.is_some() {
-            return Err(PyRuntimeError::new_err(
-                "cannot add agents after the simulation has started",
-            ));
-        }
-        self.pending.push(PendingAgentSpec::PeriodicProducer {
-            name,
-            period,
-            target,
-            asleep_until,
-        });
-        Ok(())
+        let kind = PendingAgentKind::PeriodicProducer { period, target };
+        self.push_pending(name, asleep_until, kind)
     }
 
     /// Adds a built-in periodic consumer agent.
@@ -979,17 +939,8 @@ impl PySimulation {
         period: u64,
         asleep_until: Option<u64>,
     ) -> PyResult<()> {
-        if self.built.is_some() {
-            return Err(PyRuntimeError::new_err(
-                "cannot add agents after the simulation has started",
-            ));
-        }
-        self.pending.push(PendingAgentSpec::PeriodicConsumer {
-            name,
-            period,
-            asleep_until,
-        });
-        Ok(())
+        let kind = PendingAgentKind::PeriodicConsumer { period };
+        self.push_pending(name, asleep_until, kind)
     }
 
     /// Adds a built-in geometric producer agent.
@@ -1001,18 +952,8 @@ impl PySimulation {
         target: String,
         asleep_until: Option<u64>,
     ) -> PyResult<()> {
-        if self.built.is_some() {
-            return Err(PyRuntimeError::new_err(
-                "cannot add agents after the simulation has started",
-            ));
-        }
-        self.pending.push(PendingAgentSpec::GeometricProducer {
-            name,
-            mean_gap,
-            target,
-            asleep_until,
-        });
-        Ok(())
+        let kind = PendingAgentKind::GeometricProducer { mean_gap, target };
+        self.push_pending(name, asleep_until, kind)
     }
 
     /// Adds a built-in geometric consumer agent.
@@ -1023,17 +964,8 @@ impl PySimulation {
         mean_gap: f64,
         asleep_until: Option<u64>,
     ) -> PyResult<()> {
-        if self.built.is_some() {
-            return Err(PyRuntimeError::new_err(
-                "cannot add agents after the simulation has started",
-            ));
-        }
-        self.pending.push(PendingAgentSpec::GeometricConsumer {
-            name,
-            mean_gap,
-            asleep_until,
-        });
-        Ok(())
+        let kind = PendingAgentKind::GeometricConsumer { mean_gap };
+        self.push_pending(name, asleep_until, kind)
     }
 
     /// Adds a custom Python agent object implementing `on_message(ctx, msg)`
@@ -1047,33 +979,22 @@ impl PySimulation {
         drain_all: bool,
         asleep_until: Option<u64>,
     ) -> PyResult<()> {
-        if self.built.is_some() {
-            return Err(PyRuntimeError::new_err(
-                "cannot add agents after the simulation has started",
-            ));
-        }
-        self.pending.push(PendingAgentSpec::Custom {
-            name,
+        let kind = PendingAgentKind::Custom {
             obj: agent,
             proactive,
             drain_all,
-            asleep_until,
-        });
-        Ok(())
+        };
+        self.push_pending(name, asleep_until, kind)
     }
 
     /// Runs the simulation until halt, interrupt, or yield.
     fn run(&mut self) -> PyResult<PyRunOutcome> {
-        let outcome = self.ensure_built()?.run_until_yield(None);
-        self.take_callback_error()?;
-        Ok(outcome.into())
+        self.run_until_yield(None)
     }
 
     /// Runs until `time` (without executing `time`), halt, interrupt, or yield.
     fn run_until(&mut self, time: u64) -> PyResult<PyRunOutcome> {
-        let outcome = self.ensure_built()?.run_until_yield(Some(time));
-        self.take_callback_error()?;
-        Ok(outcome.into())
+        self.run_until_yield(Some(time))
     }
 
     /// Runs until an agent yields, `max_time` is reached, or the run halts.
@@ -1091,14 +1012,13 @@ impl PySimulation {
         let fresh_error_slot = Arc::new(Mutex::new(None));
         let fresh_seed_slot = Arc::new(AtomicU64::new(self.seed));
         for index in 0..cloned.agents().len() {
-            if let Ok(idx) = u32::try_from(index) {
-                if let Some(custom) = cloned
-                    .agent_mut(AgentId::new(idx))
-                    .and_then(|a| a.downcast_mut::<PyCustomAgent>())
-                {
-                    custom.error_slot = Arc::clone(&fresh_error_slot);
-                    custom.seed_slot = Arc::clone(&fresh_seed_slot);
-                }
+            let custom = u32::try_from(index)
+                .ok()
+                .and_then(|idx| cloned.agent_mut(AgentId::new(idx)))
+                .and_then(|a| a.downcast_mut::<PyCustomAgent>());
+            if let Some(custom) = custom {
+                custom.error_slot = Arc::clone(&fresh_error_slot);
+                custom.seed_slot = Arc::clone(&fresh_seed_slot);
             }
         }
         Ok(Self {
@@ -1126,14 +1046,9 @@ impl PySimulation {
     fn push_message(&mut self, agent_name: &str, payload: &Bound<'_, PyAny>) -> PyResult<()> {
         let sim = self.ensure_built()?;
         let now = sim.time();
-        let target_id = sim
-            .agent_id(agent_name)
-            .ok_or_else(|| PyValueError::new_err(format!("unknown agent '{agent_name}'")))?;
-        let Some(agent) = sim.agent_mut(target_id) else {
-            return Err(PyValueError::new_err(format!(
-                "unknown agent '{agent_name}'"
-            )));
-        };
+        let unknown = || PyValueError::new_err(format!("unknown agent '{agent_name}'"));
+        let target_id = sim.agent_id(agent_name).ok_or_else(unknown)?;
+        let agent = sim.agent_mut(target_id).ok_or_else(unknown)?;
         let mut msg = Message::new(now, PyPayload::from_py(payload));
         msg.destination = Some(target_id);
         agent.state.queue.push_back(msg);
@@ -1190,44 +1105,22 @@ impl PySimulation {
 
     /// Consumed message counts by agent name.
     fn consumed_counts(&mut self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let (agents, py_names) = self.agents_with_py_names(py)?;
-        let dict = PyDict::new(py);
-        for (name, agent) in py_names.iter().zip(agents.iter()) {
-            dict.set_item(name.bind(py), agent.consumed_count())?;
-        }
-        Ok(dict.unbind())
+        self.agent_dict(py, |agent| Some(agent.consumed_count()))
     }
 
     /// Produced message counts by agent name.
     fn produced_counts(&mut self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let (agents, py_names) = self.agents_with_py_names(py)?;
-        let dict = PyDict::new(py);
-        for (name, agent) in py_names.iter().zip(agents.iter()) {
-            dict.set_item(name.bind(py), agent.produced_count())?;
-        }
-        Ok(dict.unbind())
+        self.agent_dict(py, |agent| Some(agent.produced_count()))
     }
 
     /// Current queue depths by agent name.
     fn queue_lengths(&mut self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let (agents, py_names) = self.agents_with_py_names(py)?;
-        let dict = PyDict::new(py);
-        for (name, agent) in py_names.iter().zip(agents.iter()) {
-            dict.set_item(name.bind(py), agent.state.queue.len())?;
-        }
-        Ok(dict.unbind())
+        self.agent_dict(py, |agent| Some(agent.state.queue.len()))
     }
 
     /// Mean message wait durations by agent name.
     fn avg_wait_times(&mut self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let (agents, py_names) = self.agents_with_py_names(py)?;
-        let dict = PyDict::new(py);
-        for (name, agent) in py_names.iter().zip(agents.iter()) {
-            if let Some(wait) = agent.avg_wait() {
-                dict.set_item(name.bind(py), wait)?;
-            }
-        }
-        Ok(dict.unbind())
+        self.agent_dict(py, SimulationAgent::avg_wait)
     }
 
     /// Enables structured lifecycle tracing (with `repr()` payloads) from the current tick onward.
