@@ -8,10 +8,8 @@ use std::fmt;
 use rand::{Rng, RngExt as _};
 use rand_distr::StandardNormal;
 
+use super::cross_entropy::{RankedSample, elite_count, select_and_order_elites};
 use super::{CrossEntropyUpdate, ObjectiveScore};
-
-/// Largest population for which full sorting beats partial selection overhead.
-const FULL_SORT_POPULATION_THRESHOLD: usize = 12;
 
 /// Largest category count tracked in a stack buffer during `fit_categorical`.
 const STACK_CATEGORY_COUNTS: usize = 64;
@@ -195,6 +193,22 @@ impl MixedCrossEntropySample {
     #[must_use]
     pub const fn new(point: Vec<MixedValue>, score: ObjectiveScore) -> Self {
         Self { point, score }
+    }
+}
+
+impl RankedSample for MixedCrossEntropySample {
+    #[inline]
+    fn score(&self) -> ObjectiveScore {
+        self.score
+    }
+
+    fn compare_points(&self, other: &Self) -> Ordering {
+        self.point
+            .iter()
+            .zip(&other.point)
+            .map(|(&a, &b)| a.total_cmp(b))
+            .find(|ord| ord.is_ne())
+            .unwrap_or(Ordering::Equal)
     }
 }
 
@@ -469,8 +483,8 @@ impl MixedCrossEntropyOptimizer {
         if valid_samples == 0 {
             return Ok(None);
         }
-        let elite_samples = compute_elite_count(valid_samples, self.elite_fraction);
-        select_and_order_mixed_elites(samples, valid_samples, elite_samples);
+        let elite_samples = elite_count(valid_samples, self.elite_fraction);
+        select_and_order_elites(samples, valid_samples, elite_samples);
         let elites = &samples[..elite_samples];
         let generation_best = &elites[0];
         let replace_best = self
@@ -547,48 +561,6 @@ impl MixedCrossEntropyOptimizer {
         let inv_n = 1.0 / elites.len() as f64;
         for (dim_index, state) in self.dims.iter_mut().enumerate() {
             fit_dimension(state, elites, dim_index, lr, keep, inv_n);
-        }
-    }
-}
-
-/// Places the `elite_samples` best entries of `samples` at the front in
-/// canonical descending-score order.
-fn select_and_order_mixed_elites(
-    samples: &mut [MixedCrossEntropySample],
-    valid_samples: usize,
-    elite_samples: usize,
-) {
-    let all_valid = valid_samples == samples.len();
-    if elite_samples == 1 {
-        let mut best_index = 0;
-        if all_valid {
-            for index in 1..samples.len() {
-                if compare_valid_mixed_samples(&samples[index], &samples[best_index]).is_lt() {
-                    best_index = index;
-                }
-            }
-        } else {
-            for index in 1..samples.len() {
-                if compare_mixed_samples(&samples[index], &samples[best_index]).is_lt() {
-                    best_index = index;
-                }
-            }
-        }
-        samples.swap(0, best_index);
-    } else if samples.len() <= FULL_SORT_POPULATION_THRESHOLD || elite_samples == samples.len() {
-        if all_valid {
-            samples.sort_unstable_by(compare_valid_mixed_samples);
-        } else {
-            samples.sort_unstable_by(compare_mixed_samples);
-        }
-    } else {
-        if all_valid {
-            let _ = samples.select_nth_unstable_by(elite_samples - 1, compare_valid_mixed_samples);
-        } else {
-            let _ = samples.select_nth_unstable_by(elite_samples - 1, compare_mixed_samples);
-        }
-        if elite_samples > 2 {
-            samples[..elite_samples - 1].sort_unstable_by(compare_valid_mixed_samples);
         }
     }
 }
@@ -1126,66 +1098,6 @@ fn validate_mixed_samples(
         valid += 1;
     }
     Ok(valid)
-}
-
-/// Breaks ties between equal-scored valid mixed samples via total score order
-/// and then lexicographical coordinate order.
-#[cold]
-fn compare_valid_mixed_tie(
-    left: &MixedCrossEntropySample,
-    right: &MixedCrossEntropySample,
-) -> Ordering {
-    right.score.total_cmp(&left.score).then_with(|| {
-        left.point
-            .iter()
-            .zip(&right.point)
-            .map(|(&a, &b)| a.total_cmp(b))
-            .find(|ord| ord.is_ne())
-            .unwrap_or(Ordering::Equal)
-    })
-}
-
-/// Orders two known-valid mixed samples highest score first, breaking ties
-/// deterministically by coordinate values.
-#[inline]
-fn compare_valid_mixed_samples(
-    left: &MixedCrossEntropySample,
-    right: &MixedCrossEntropySample,
-) -> Ordering {
-    if left.score > right.score {
-        Ordering::Less
-    } else if left.score < right.score {
-        Ordering::Greater
-    } else {
-        compare_valid_mixed_tie(left, right)
-    }
-}
-
-/// Orders valid mixed samples highest score first, breaking ties
-/// deterministically by coordinate values, and places NaNs last.
-fn compare_mixed_samples(
-    left: &MixedCrossEntropySample,
-    right: &MixedCrossEntropySample,
-) -> Ordering {
-    match (left.score.is_nan(), right.score.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => compare_valid_mixed_samples(left, right),
-    }
-}
-
-/// Computes the elite count for `valid_samples` and `elite_fraction`.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn compute_elite_count(valid_samples: usize, elite_fraction: f64) -> usize {
-    let product = valid_samples as f64 * elite_fraction;
-    let nearest = product.round();
-    let count = if (product - nearest).abs() <= nearest * 4.0 * f64::EPSILON {
-        nearest
-    } else {
-        product.ceil()
-    };
-    (count as usize).clamp(1, valid_samples)
 }
 
 /// Maps `value` from `[lower, upper]` into `[0, 1]`.

@@ -584,10 +584,36 @@ fn validate_config<const N: usize>(
     Ok(())
 }
 
+/// A scored sample that elite selection ranks best first, NaN scores last,
+/// with a deterministic tie-break.
+pub(super) trait RankedSample {
+    /// Objective score to maximize; NaN marks an unusable sample.
+    fn score(&self) -> ObjectiveScore;
+
+    /// Orders points lexicographically by a total order on coordinates.
+    fn compare_points(&self, other: &Self) -> Ordering;
+}
+
+impl<const N: usize> RankedSample for CrossEntropySample<N> {
+    #[inline]
+    fn score(&self) -> ObjectiveScore {
+        self.score
+    }
+
+    fn compare_points(&self, other: &Self) -> Ordering {
+        self.point
+            .iter()
+            .zip(&other.point)
+            .map(|(left, right)| left.total_cmp(right))
+            .find(|ordering| ordering.is_ne())
+            .unwrap_or(Ordering::Equal)
+    }
+}
+
 /// Places the `elite_samples` best entries of `samples` at the front in
 /// canonical descending-score order.
-fn select_and_order_elites<const N: usize>(
-    samples: &mut [CrossEntropySample<N>],
+pub(super) fn select_and_order_elites<S: RankedSample>(
+    samples: &mut [S],
     valid_samples: usize,
     elite_samples: usize,
 ) {
@@ -692,11 +718,8 @@ fn valid_coordinate(value: f64, dimension: CrossEntropyDimension) -> bool {
 }
 
 /// Orders valid scores from greatest to least, ties by point, and NaNs last.
-fn compare_samples<const N: usize>(
-    left: &CrossEntropySample<N>,
-    right: &CrossEntropySample<N>,
-) -> Ordering {
-    match (left.score.is_nan(), right.score.is_nan()) {
+fn compare_samples<S: RankedSample>(left: &S, right: &S) -> Ordering {
+    match (left.score().is_nan(), right.score().is_nan()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
         (false, true) => Ordering::Less,
@@ -707,30 +730,21 @@ fn compare_samples<const N: usize>(
 /// Breaks ties between equal-scored valid samples via total score order
 /// (distinguishing `-0.0` from `+0.0`) and then lexicographical point order.
 #[cold]
-fn compare_valid_tie<const N: usize>(
-    left: &CrossEntropySample<N>,
-    right: &CrossEntropySample<N>,
-) -> Ordering {
-    right.score.total_cmp(&left.score).then_with(|| {
-        left.point
-            .iter()
-            .zip(&right.point)
-            .map(|(left, right)| left.total_cmp(right))
-            .find(|ordering| ordering.is_ne())
-            .unwrap_or(Ordering::Equal)
-    })
+fn compare_valid_tie<S: RankedSample>(left: &S, right: &S) -> Ordering {
+    right
+        .score()
+        .total_cmp(&left.score())
+        .then_with(|| left.compare_points(right))
 }
 
 /// Orders two known-valid scores from greatest to least, then points
 /// lexicographically, so equal-scored samples have one fixed order.
 #[inline]
-fn compare_valid_samples<const N: usize>(
-    left: &CrossEntropySample<N>,
-    right: &CrossEntropySample<N>,
-) -> Ordering {
-    if left.score > right.score {
+fn compare_valid_samples<S: RankedSample>(left: &S, right: &S) -> Ordering {
+    let (left_score, right_score) = (left.score(), right.score());
+    if left_score > right_score {
         Ordering::Less
-    } else if left.score < right.score {
+    } else if left_score < right_score {
         Ordering::Greater
     } else {
         compare_valid_tie(left, right)
@@ -743,7 +757,7 @@ fn compare_valid_samples<const N: usize>(
 /// with a population can land a few ulps above the intended integer; such
 /// products snap to that integer before rounding up.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn elite_count(valid_samples: usize, elite_fraction: f64) -> usize {
+pub(super) fn elite_count(valid_samples: usize, elite_fraction: f64) -> usize {
     let product = valid_samples as f64 * elite_fraction;
     let nearest = product.round();
     let count = if (product - nearest).abs() <= nearest * 4.0 * f64::EPSILON {
