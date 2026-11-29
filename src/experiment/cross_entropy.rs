@@ -846,7 +846,7 @@ fn normalize(value: f64, dimension: CrossEntropyDimension) -> f64 {
 /// Projects an out-of-domain value into its normalized domain without calling
 /// `libm::fmod`.
 #[inline]
-fn normalize_out_of_domain(value: f64, dimension: CrossEntropyDimension) -> f64 {
+pub(super) fn normalize_out_of_domain(value: f64, dimension: CrossEntropyDimension) -> f64 {
     match dimension {
         CrossEntropyDimension::Linear => {
             // Reflection is symmetric about zero. Unlike `rem_euclid`, which

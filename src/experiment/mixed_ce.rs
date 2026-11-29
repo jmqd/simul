@@ -8,7 +8,10 @@ use std::fmt;
 use rand::{Rng, RngExt as _};
 use rand_distr::StandardNormal;
 
-use super::cross_entropy::{RankedSample, elite_count, select_and_order_elites};
+use super::cross_entropy::{
+    CrossEntropyDimension, RankedSample, elite_count, normalize_out_of_domain,
+    select_and_order_elites,
+};
 use super::{CrossEntropyUpdate, ObjectiveScore};
 
 /// Largest category count tracked in a stack buffer during `fit_categorical`.
@@ -1152,17 +1155,11 @@ fn wrap_unit(value: f64) -> f64 {
 /// Wraps an out-of-domain value into `[0, 1)` without calling `libm::fmod`.
 #[cold]
 fn wrap_unit_out_of_domain(value: f64) -> f64 {
-    if !value.is_finite() {
-        return 0.0;
-    }
-    // Bit-identical to `value.rem_euclid(1.0)` for all finite `f64`.
-    let remainder = (value - value.trunc()).copysign(value);
-    let wrapped = if remainder < 0.0 {
-        remainder + 1.0
+    if value.is_finite() {
+        normalize_out_of_domain(value, CrossEntropyDimension::Circular)
     } else {
-        remainder
-    };
-    if wrapped >= 1.0 { 0.0 } else { wrapped }
+        0.0
+    }
 }
 
 /// Signed shortest circular displacement from `from` to `to` on `[0, 1)`.
