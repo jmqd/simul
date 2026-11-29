@@ -233,12 +233,12 @@ mod tests {
         assert_eq!(&[0, 1], schedule_indices.as_slice());
     }
 
-    #[test]
-    fn metropolis_can_move_downhill_but_returns_the_best_state() {
-        let mut rng = FixedRng::new(0);
+    /// Runs two unit-temperature decrement proposals from 10 with a fixed RNG
+    /// word, returning the states perturbed from and the search result.
+    fn run_decrements(word: u64) -> (Vec<i32>, Option<NonClone>) {
         let mut visited = Vec::new();
         let result = simulated_annealing_search_with_rng(
-            &mut rng,
+            &mut FixedRng::new(word),
             |_| NonClone(10),
             |current, _| {
                 visited.push(current.0);
@@ -248,27 +248,19 @@ mod tests {
             |_| 1.0,
             2,
         );
+        (visited, result)
+    }
 
+    #[test]
+    fn metropolis_can_move_downhill_but_returns_the_best_state() {
+        let (visited, result) = run_decrements(0);
         assert_eq!(&[10, 9], visited.as_slice());
         assert_eq!(Some(NonClone(10)), result);
     }
 
     #[test]
     fn metropolis_rejects_a_downhill_move_above_its_probability() {
-        let mut rng = FixedRng::new(u64::MAX);
-        let mut visited = Vec::new();
-        let result = simulated_annealing_search_with_rng(
-            &mut rng,
-            |_| NonClone(10),
-            |current, _| {
-                visited.push(current.0);
-                NonClone(current.0 - 1)
-            },
-            |state| f64::from(state.0),
-            |_| 1.0,
-            2,
-        );
-
+        let (visited, result) = run_decrements(u64::MAX);
         assert_eq!(&[10, 10], visited.as_slice());
         assert_eq!(Some(NonClone(10)), result);
     }
@@ -384,18 +376,18 @@ mod tests {
 
     #[test]
     fn annealing_escapes_a_local_maximum_that_greedy_search_cannot() {
-        let mut annealing_rng = FixedRng::new(0);
+        let landscape = |state: &NonClone| match state.0 {
+            0 => 10.0,
+            1 => 0.0,
+            2 => 5.0,
+            3 => 20.0,
+            _ => f64::NEG_INFINITY,
+        };
         let annealed = simulated_annealing_search_with_rng(
-            &mut annealing_rng,
+            &mut FixedRng::new(0),
             |_| NonClone(0),
             |current, _| NonClone((current.0 + 1).min(3)),
-            |state| match state.0 {
-                0 => 10.0,
-                1 => 0.0,
-                2 => 5.0,
-                3 => 20.0,
-                _ => f64::NEG_INFINITY,
-            },
+            landscape,
             |_| 1.0,
             3,
         );
@@ -404,13 +396,7 @@ mod tests {
             &mut PanicRng,
             |_| NonClone(0),
             |current, _| NonClone((current.0 + 1).min(3)),
-            |state| match state.0 {
-                0 => 10.0,
-                1 => 0.0,
-                2 => 5.0,
-                3 => 20.0,
-                _ => f64::NEG_INFINITY,
-            },
+            landscape,
             |_| 0.0,
             3,
         );
