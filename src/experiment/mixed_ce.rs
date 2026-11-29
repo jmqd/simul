@@ -553,25 +553,52 @@ impl MixedCrossEntropyOptimizer {
 
     /// Fits all dimensions to `elites` with smoothing weight `learning_rate`.
     fn fit(&mut self, elites: &[MixedCrossEntropySample]) {
-        let lr = self.learning_rate;
-        let keep = 1.0 - lr;
-        let inv_n = 1.0 / elites.len() as f64;
+        let weights = Smoothing {
+            lr: self.learning_rate,
+            keep: 1.0 - self.learning_rate,
+            inv_n: 1.0 / elites.len() as f64,
+        };
         for (dim_index, state) in self.dims.iter_mut().enumerate() {
-            fit_dimension(state, elites, dim_index, lr, keep, inv_n);
+            fit_dimension(state, elites, dim_index, weights);
         }
     }
 }
 
+/// Smoothing weights shared by every dimension in one update.
+#[derive(Clone, Copy)]
+struct Smoothing {
+    /// Weight of the elite statistics.
+    lr: f64,
+    /// Weight retained by the previous parameters (`1 - lr`).
+    keep: f64,
+    /// Reciprocal of the elite count.
+    inv_n: f64,
+}
+
+impl Smoothing {
+    /// Blends `std` toward the elite deviation given the elites' summed
+    /// squared deviations, floored at `min_std`.
+    fn std(self, std: f64, sum_sq: f64, min_std: f64) -> f64 {
+        (std * std)
+            .mul_add(self.keep, sum_sq * self.inv_n * self.lr)
+            .max(0.0)
+            .sqrt()
+            .max(min_std)
+    }
+}
+
 /// Fits a single dimension's distribution parameters to `elites`.
-#[allow(clippy::suboptimal_flops)]
 fn fit_dimension(
     state: &mut DimState,
     elites: &[MixedCrossEntropySample],
     dim_index: usize,
-    lr: f64,
-    keep: f64,
-    inv_n: f64,
+    weights: Smoothing,
 ) {
+    let floats = || {
+        elites
+            .iter()
+            .filter_map(move |s| s.point[dim_index].as_f64())
+    };
     match state {
         DimState::Continuous {
             lower,
@@ -585,19 +612,10 @@ fn fit_dimension(
                 *std = *min_std;
                 return;
             }
-            fit_linear_normalized(
-                elites
-                    .iter()
-                    .filter_map(|s| s.point[dim_index].as_f64())
-                    .map(|v| normalize_to_unit(v, *lower, *upper)),
-                elites.len(),
-                mean,
-                std,
-                *min_std,
-                lr,
-                keep,
-                inv_n,
-            );
+            let units = floats().map(|v| normalize_to_unit(v, *lower, *upper));
+            with_units(units, elites.len(), |units| {
+                fit_linear(units, mean, std, *min_std, weights);
+            });
         }
         DimState::Circular {
             lower,
@@ -606,9 +624,10 @@ fn fit_dimension(
             std,
             min_std,
         } => {
-            fit_circular_dimension(
-                elites, dim_index, *lower, *upper, mean, std, *min_std, lr, keep, inv_n,
-            );
+            let units = floats().map(|v| normalize_to_unit(v, *lower, *upper));
+            with_units(units, elites.len(), |units| {
+                fit_circular(units, mean, std, *min_std, weights);
+            });
         }
         DimState::Integer {
             min,
@@ -623,149 +642,76 @@ fn fit_dimension(
                 return;
             }
             let (lo, hi) = (*min as f64, *max as f64);
-            fit_linear_normalized(
-                elites
-                    .iter()
-                    .filter_map(|s| s.point[dim_index].as_i64())
-                    .map(|v| normalize_to_unit(v as f64, lo, hi)),
-                elites.len(),
-                mean,
-                std,
-                *min_std,
-                lr,
-                keep,
-                inv_n,
-            );
+            let units = elites
+                .iter()
+                .filter_map(|s| s.point[dim_index].as_i64())
+                .map(|v| normalize_to_unit(v as f64, lo, hi));
+            with_units(units, elites.len(), |units| {
+                fit_linear(units, mean, std, *min_std, weights);
+            });
         }
         DimState::Categorical {
             probabilities,
             min_probability,
-        } => fit_categorical(
-            probabilities,
-            *min_probability,
-            elites,
-            dim_index,
-            lr,
-            keep,
-            inv_n,
-        ),
+        } => fit_categorical(probabilities, *min_probability, elites, dim_index, weights),
     }
 }
 
-/// Smoothly fits a linear unit-interval Gaussian from normalized elite values,
-/// caching them once so each elite is extracted and normalized only once.
-#[allow(clippy::too_many_arguments, clippy::suboptimal_flops)]
-fn fit_linear_normalized(
-    values: impl Iterator<Item = f64>,
-    capacity_hint: usize,
-    mean: &mut f64,
-    std: &mut f64,
-    min_std: f64,
-    lr: f64,
-    keep: f64,
-    inv_n: f64,
-) {
-    let mut stack_buf = [0.0_f64; STACK_ELITE_BUFFER];
-    let mut heap_buf = Vec::new();
-    let mut sum = -0.0_f64;
-    let slice: &[f64] = if capacity_hint <= STACK_ELITE_BUFFER {
+/// Buffers normalized elite values, on the stack when they fit, so each elite
+/// is extracted and normalized only once, then passes them to `fit`.
+fn with_units(values: impl Iterator<Item = f64>, capacity_hint: usize, fit: impl FnOnce(&[f64])) {
+    if capacity_hint <= STACK_ELITE_BUFFER {
+        let mut buffer = [0.0_f64; STACK_ELITE_BUFFER];
         let mut count = 0_usize;
-        for (slot, u) in stack_buf.iter_mut().zip(values) {
+        for (slot, u) in buffer.iter_mut().zip(values) {
             *slot = u;
-            sum += u;
             count += 1;
         }
-        &stack_buf[..count]
+        fit(&buffer[..count]);
     } else {
-        heap_buf.reserve(capacity_hint);
-        for u in values {
-            heap_buf.push(u);
-            sum += u;
-        }
-        &heap_buf
-    };
-    let elite_mean = sum * inv_n;
-    let mut sum_sq = -0.0_f64;
-    for &u in slice {
-        let d = u - elite_mean;
-        sum_sq += d * d;
+        let mut buffer = Vec::with_capacity(capacity_hint);
+        buffer.extend(values);
+        fit(&buffer);
     }
-    let elite_var = sum_sq * inv_n;
-    *mean = mean.mul_add(keep, elite_mean * lr).clamp(0.0, 1.0);
-    *std = (*std * *std)
-        .mul_add(keep, elite_var * lr)
-        .max(0.0)
-        .sqrt()
-        .max(min_std);
 }
 
-/// Smoothly fits a circular dimension, normalizing each elite coordinate once.
-#[allow(clippy::too_many_arguments, clippy::suboptimal_flops)]
-fn fit_circular_dimension(
-    elites: &[MixedCrossEntropySample],
-    dim_index: usize,
-    lower: f64,
-    upper: f64,
-    mean: &mut f64,
-    std: &mut f64,
-    min_std: f64,
-    lr: f64,
-    keep: f64,
-    inv_n: f64,
-) {
-    let mut stack_buf = [0.0_f64; STACK_ELITE_BUFFER];
-    let mut heap_buf = Vec::new();
-    let mut sin_sum = 0.0_f64;
-    let mut cos_sum = 0.0_f64;
-    let slice: &[f64] = if elites.len() <= STACK_ELITE_BUFFER {
-        let mut count = 0_usize;
-        for (slot, v) in stack_buf
-            .iter_mut()
-            .zip(elites.iter().filter_map(|s| s.point[dim_index].as_f64()))
-        {
-            let u = normalize_to_unit(v, lower, upper);
-            *slot = u;
-            count += 1;
-            let (s, c) = (u * TAU).sin_cos();
-            sin_sum += s;
-            cos_sum += c;
-        }
-        &stack_buf[..count]
-    } else {
-        heap_buf.reserve(elites.len());
-        for sample in elites {
-            if let Some(v) = sample.point[dim_index].as_f64() {
-                let u = normalize_to_unit(v, lower, upper);
-                heap_buf.push(u);
-                let (s, c) = (u * TAU).sin_cos();
-                sin_sum += s;
-                cos_sum += c;
-            }
-        }
-        &heap_buf
-    };
+/// Sums the squared `deviation` of each unit value, in order.
+#[allow(clippy::suboptimal_flops)]
+fn sum_squares(units: &[f64], deviation: impl Fn(f64) -> f64) -> f64 {
+    units.iter().fold(-0.0, |sum, &u| {
+        let d = deviation(u);
+        sum + d * d
+    })
+}
+
+/// Smoothly fits a linear unit-interval Gaussian to normalized elite values.
+fn fit_linear(units: &[f64], mean: &mut f64, std: &mut f64, min_std: f64, weights: Smoothing) {
+    let elite_mean = units.iter().fold(-0.0, |sum, &u| sum + u) * weights.inv_n;
+    let sum_sq = sum_squares(units, |u| u - elite_mean);
+    *mean = mean
+        .mul_add(weights.keep, elite_mean * weights.lr)
+        .clamp(0.0, 1.0);
+    *std = weights.std(*std, sum_sq, min_std);
+}
+
+/// Smoothly fits a wrapped unit-interval Gaussian to normalized elite values.
+fn fit_circular(units: &[f64], mean: &mut f64, std: &mut f64, min_std: f64, weights: Smoothing) {
+    let (sin_sum, cos_sum) = units.iter().fold((0.0_f64, 0.0_f64), |(sines, cosines), &u| {
+        let (sine, cosine) = (u * TAU).sin_cos();
+        (sines + sine, cosines + cosine)
+    });
     let elite_mean = if sin_sum.hypot(cos_sum) <= 1.0e-12 {
         *mean
     } else {
         wrap_unit(sin_sum.atan2(cos_sum) / TAU)
     };
-    let next_mean = if keep <= 0.0 {
+    let sum_sq = sum_squares(units, |u| circular_delta_unit(elite_mean, u));
+    *mean = if weights.keep <= 0.0 {
         elite_mean
     } else {
-        wrap_unit(lr.mul_add(circular_delta_unit(*mean, elite_mean), *mean))
+        wrap_unit(weights.lr.mul_add(circular_delta_unit(*mean, elite_mean), *mean))
     };
-    let mut sum_sq = -0.0_f64;
-    for &u in slice {
-        let d = circular_delta_unit(elite_mean, u);
-        sum_sq += d * d;
-    }
-    let elite_var = sum_sq * inv_n;
-    *mean = next_mean;
-    *std = (*std * *std)
-        .mul_add(keep, elite_var * lr)
-        .max(0.0)
-        .sqrt()
-        .max(min_std);
+    *std = weights.std(*std, sum_sq, min_std);
 }
 
 /// Smoothly fits a categorical probability vector with a per-category floor.
@@ -774,9 +720,7 @@ fn fit_categorical(
     floor: f64,
     elites: &[MixedCrossEntropySample],
     dim_index: usize,
-    lr: f64,
-    keep: f64,
-    inv_n: f64,
+    weights: Smoothing,
 ) {
     let k = probabilities.len();
     let mut stack_counts = [0_usize; STACK_CATEGORY_COUNTS];
@@ -794,8 +738,8 @@ fn fit_categorical(
     }
     let mut total = 0.0_f64;
     for (prob, &count) in probabilities.iter_mut().zip(counts.iter()) {
-        let emp = count as f64 * inv_n;
-        *prob = prob.mul_add(keep, emp * lr).max(floor);
+        let emp = count as f64 * weights.inv_n;
+        *prob = prob.mul_add(weights.keep, emp * weights.lr).max(floor);
         total += *prob;
     }
     if total > 0.0 {
@@ -808,10 +752,7 @@ fn fit_categorical(
                 *prob = (*prob - floor).mul_add(scale, floor);
             }
         } else {
-            let uniform = 1.0 / k as f64;
-            for prob in probabilities.iter_mut() {
-                *prob = uniform;
-            }
+            probabilities.fill(1.0 / k as f64);
         }
     }
 }
