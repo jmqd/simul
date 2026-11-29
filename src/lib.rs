@@ -2265,12 +2265,9 @@ impl<M: std::fmt::Debug> Simulation<M> {
     /// Enables structured lifecycle tracing from the current tick onward,
     /// recording a `Debug` summary of each sent message payload.
     pub fn enable_trace_with_payloads(&mut self) {
+        self.enable_trace();
         if let Some(recorder) = &mut self.trace {
-            recorder.enabled = true;
             recorder.format_payload = Some(debug_format_payload::<M>);
-        } else {
-            let names = self.agents.iter().map(|a| a.name.clone()).collect();
-            self.trace = Some(TraceRecorder::new(names, Some(debug_format_payload::<M>)));
         }
     }
 }
