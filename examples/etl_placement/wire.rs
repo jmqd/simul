@@ -152,22 +152,9 @@ impl Unit {
     }
 }
 
-const fn kind_code(kind: ConnKind) -> u64 {
-    match kind {
-        ConnKind::Replication => 0,
-        ConnKind::Sql => 1,
-        ConnKind::Http => 2,
-    }
-}
-
-fn kind_from(code: u64) -> ConnKind {
-    match code {
-        0 => ConnKind::Replication,
-        1 => ConnKind::Sql,
-        2 => ConnKind::Http,
-        other => panic!("unknown connection kind {other}"),
-    }
-}
+// A fieldless enum travels as its declaration index (`value as u64`), which
+// is also its position in these tables.
+const CONN_KINDS: [ConnKind; 3] = [ConnKind::Replication, ConnKind::Sql, ConnKind::Http];
 
 const OPS: [Op; 19] = [
     Op::Begin,
@@ -191,36 +178,13 @@ const OPS: [Op; 19] = [
     Op::StartCopy,
 ];
 
-fn op_code(op: Op) -> u64 {
-    let index = OPS
-        .iter()
-        .position(|candidate| *candidate == op)
-        .unwrap_or_else(|| panic!("{op:?} is listed in OPS"));
-    index as u64
-}
-
-fn op_from(code: u64) -> Op {
-    usize::try_from(code)
-        .ok()
-        .and_then(|index| OPS.get(index).copied())
-        .unwrap_or_else(|| panic!("unknown op code {code}"))
-}
-
 const HTTP_KINDS: [HttpKind; 3] = [HttpKind::Insert, HttpKind::Poll, HttpKind::Ddl];
 
-const fn http_code(kind: HttpKind) -> u64 {
-    match kind {
-        HttpKind::Insert => 0,
-        HttpKind::Poll => 1,
-        HttpKind::Ddl => 2,
-    }
-}
-
-fn http_kind_from(code: u64) -> HttpKind {
+fn from_code<T: Copy>(table: &[T], code: u64, what: &str) -> T {
     usize::try_from(code)
         .ok()
-        .and_then(|index| HTTP_KINDS.get(index).copied())
-        .unwrap_or_else(|| panic!("unknown HTTP kind {code}"))
+        .and_then(|index| table.get(index).copied())
+        .unwrap_or_else(|| panic!("unknown {what} {code}"))
 }
 
 /// Accumulates frames for one peer.
@@ -238,13 +202,13 @@ impl FrameWriter {
         let words = &mut self.words;
         words.push(conn);
         match unit {
-            Unit::Syn { kind, one_way_us } => words.extend([0, kind_code(kind), one_way_us]),
+            Unit::Syn { kind, one_way_us } => words.extend([0, kind as u64, one_way_us]),
             Unit::Ping => words.push(1),
             Unit::Pong => words.push(2),
             Unit::Close => words.push(3),
             Unit::Reset => words.push(4),
             Unit::Credit { consumed } => words.extend([5, consumed]),
-            Unit::Query { id, op, a, b } => words.extend([6, id, op_code(op), a, b]),
+            Unit::Query { id, op, a, b } => words.extend([6, id, op as u64, a, b]),
             Unit::Reply { id, value } => words.extend([7, id, value]),
             Unit::Wal(chunk) => words.extend([
                 8,
@@ -265,7 +229,7 @@ impl FrameWriter {
                 bytes,
                 kind,
                 of,
-            } => words.extend([12, id, bytes, http_code(kind), of]),
+            } => words.extend([12, id, bytes, kind as u64, of]),
             Unit::HttpResponse { id, durable_at } => words.extend([13, id, durable_at]),
         }
     }
@@ -306,7 +270,7 @@ pub(crate) fn decode_each(mut bytes: &[u8], mut on_frame: impl FnMut(ConnId, Uni
         let mut word = || require_word(&mut bytes, tag);
         let unit = match tag {
             0 => Unit::Syn {
-                kind: kind_from(word()),
+                kind: from_code(&CONN_KINDS, word(), "connection kind"),
                 one_way_us: word(),
             },
             1 => Unit::Ping,
@@ -316,7 +280,7 @@ pub(crate) fn decode_each(mut bytes: &[u8], mut on_frame: impl FnMut(ConnId, Uni
             5 => Unit::Credit { consumed: word() },
             6 => Unit::Query {
                 id: word(),
-                op: op_from(word()),
+                op: from_code(&OPS, word(), "op code"),
                 a: word(),
                 b: word(),
             },
@@ -348,7 +312,7 @@ pub(crate) fn decode_each(mut bytes: &[u8], mut on_frame: impl FnMut(ConnId, Uni
             12 => Unit::HttpRequest {
                 id: word(),
                 bytes: word(),
-                kind: http_kind_from(word()),
+                kind: from_code(&HTTP_KINDS, word(), "HTTP kind"),
                 of: word(),
             },
             13 => Unit::HttpResponse {
