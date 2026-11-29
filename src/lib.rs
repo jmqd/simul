@@ -1045,14 +1045,12 @@ fn visit_agent_multi_drain<M>(
             }
             MessageProcessingStatus::Done => {
                 if let Some(trace) = tick.trace.as_deref_mut() {
-                    trace.push(
+                    push_trace_consumed(
+                        trace,
                         tick.meta.time,
-                        AgentId::from_handle(handle),
-                        TraceEventKind::MessageConsumed {
-                            source: msg.source,
-                            queued_time: msg.queued_time,
-                            queue_depth: agent.state.queue.len(),
-                        },
+                        handle,
+                        &msg,
+                        agent.state.queue.len(),
                     );
                 }
                 agent.record_consumed(msg, tick.meta.time);
