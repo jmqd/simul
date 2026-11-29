@@ -1673,18 +1673,9 @@ mod tests {
                 },
             }])
             .expect("valid tell should be accepted");
-        assert_eq!(
-            search
-                .best()
-                .expect("a told candidate should become best")
-                .candidate,
-            1
-        );
-        let actual = search
-            .best()
-            .expect("a told candidate should become best")
-            .summary
-            .statistics;
+        let best = search.best().expect("a told candidate should become best");
+        assert_eq!(best.candidate, 1);
+        let actual = best.summary.statistics;
         assert_eq!(actual.count(), selecting.count());
         assert_f64_bits_eq(actual.mean(), selecting.mean());
         assert_eq!(
