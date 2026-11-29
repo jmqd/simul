@@ -183,6 +183,15 @@ fn skip_lognormal_unit(rng: &mut TrialRng) {
     let _ = rng.next_u64();
 }
 
+/// Resolves the `app` agent ID once and caches it in `app_id`.
+#[inline]
+fn cached_app_id(app_id: &mut Option<AgentId>, ctx: &AgentContext<'_, PoolMsg>) -> Option<AgentId> {
+    if app_id.is_none() {
+        *app_id = ctx.agent_id("app");
+    }
+    *app_id
+}
+
 /// Proactive Poisson workload generator with synchronized per-request complexity draws.
 #[derive(Clone, Debug)]
 struct LoadGen {
@@ -306,10 +315,7 @@ impl LoadGen {
 
 impl Agent<PoolMsg> for LoadGen {
     fn on_tick(&mut self, ctx: &mut AgentContext<'_, PoolMsg>) {
-        if self.app_id.is_none() {
-            self.app_id = ctx.agent_id("app");
-        }
-        let Some(app_id) = self.app_id else {
+        let Some(app_id) = cached_app_id(&mut self.app_id, ctx) else {
             return;
         };
         let now = ctx.time();
@@ -578,47 +584,36 @@ impl AppServer {
             .saturating_sub(entry.acquire_sent_at)
             .saturating_sub(POOL_HOP_OVERHEAD_MS);
         entry.total_pool_wait_ms = entry.total_pool_wait_ms.saturating_add(wait);
-        match entry.stage {
-            ReqStage::AcquiringFirst => {
-                entry.stage = ReqStage::QueryFirst { conn };
-                ctx.send_to(
-                    db_id,
-                    PoolMsg::RunQuery {
-                        req_id,
-                        base_ms: entry.q1_base_ms,
-                    },
-                );
-            }
-            ReqStage::AcquiringAfterRpc => {
-                entry.stage = ReqStage::QuerySecond {
+        let (stage, base_ms) = match entry.stage {
+            ReqStage::AcquiringFirst => (ReqStage::QueryFirst { conn }, entry.q1_base_ms),
+            ReqStage::AcquiringAfterRpc => (
+                ReqStage::QuerySecond {
                     first_fast_lease: 0,
                     second_conn: conn,
-                };
-                ctx.send_to(
-                    db_id,
-                    PoolMsg::RunQuery {
-                        req_id,
-                        base_ms: entry.q2_base_ms,
-                    },
-                );
-            }
-            ReqStage::AcquiringNested { first_conn } => {
-                entry.stage = ReqStage::QuerySecond {
+                },
+                entry.q2_base_ms,
+            ),
+            ReqStage::AcquiringNested { first_conn } => (
+                ReqStage::QuerySecond {
                     first_fast_lease: first_conn.lease_id,
                     second_conn: conn,
-                };
-                ctx.send_to(
-                    db_id,
-                    PoolMsg::RunQuery {
-                        req_id,
-                        base_ms: entry.q2_base_ms,
-                    },
-                );
-            }
+                },
+                entry.q2_base_ms,
+            ),
             ReqStage::QueryFirst { .. }
             | ReqStage::InExternalRpc { .. }
-            | ReqStage::QuerySecond { .. } => {}
+            | ReqStage::QuerySecond { .. } => return,
+        };
+        entry.stage = stage;
+        ctx.send_to(db_id, PoolMsg::RunQuery { req_id, base_ms });
+    }
+
+    /// Counts a measured `statement_timeout` failure and frees its worker.
+    fn finish_stmt_timeout(&mut self, ctx: &mut AgentContext<'_, PoolMsg>, req: ActiveRequest) {
+        if self.is_measured(req.arrived_at) {
+            self.measured_stmt_timeouts += 1;
         }
+        self.admit_from_backlog(ctx);
     }
 
     /// Handles a pool acquisition timeout, always releasing any outer held connection.
@@ -659,10 +654,7 @@ impl AppServer {
                 if !ok {
                     let req = occupied.remove();
                     ctx.send_to(pool_id, PoolMsg::ReleaseConn { conn });
-                    if self.is_measured(req.arrived_at) {
-                        self.measured_stmt_timeouts += 1;
-                    }
-                    self.admit_from_backlog(ctx);
+                    self.finish_stmt_timeout(ctx, req);
                     return;
                 }
                 match req_mut.class {
@@ -719,10 +711,7 @@ impl AppServer {
                 if ok {
                     self.finish_success(ctx, req, now);
                 } else {
-                    if self.is_measured(req.arrived_at) {
-                        self.measured_stmt_timeouts += 1;
-                    }
-                    self.admit_from_backlog(ctx);
+                    self.finish_stmt_timeout(ctx, req);
                 }
             }
             ReqStage::AcquiringFirst
@@ -808,22 +797,14 @@ impl Agent<PoolMsg> for AppServer {
                     self.backlog.push_back(item);
                 }
             }
-            PoolMsg::ConnGranted { req_id, conn } => {
-                self.handle_conn_granted(ctx, req_id, conn);
-            }
-            PoolMsg::ConnTimedOut { req_id } => {
-                self.handle_conn_timeout(ctx, req_id);
-            }
+            PoolMsg::ConnGranted { req_id, conn } => self.handle_conn_granted(ctx, req_id, conn),
+            PoolMsg::ConnTimedOut { req_id } => self.handle_conn_timeout(ctx, req_id),
             PoolMsg::QueryResult {
                 req_id,
                 ok,
                 exec_ms,
-            } => {
-                self.handle_query_result(ctx, req_id, ok, exec_ms);
-            }
-            PoolMsg::RpcDone { req_id } => {
-                self.handle_rpc_done(ctx, req_id);
-            }
+            } => self.handle_query_result(ctx, req_id, ok, exec_ms),
+            PoolMsg::RpcDone { req_id } => self.handle_rpc_done(ctx, req_id),
             PoolMsg::AcquireConn { .. }
             | PoolMsg::ReleaseConn { .. }
             | PoolMsg::AcquireTimerFired { .. }
@@ -879,6 +860,16 @@ impl PoolLaneState {
             deadlock_active: false,
             deadlock_events: 0,
             first_deadlock_tick: None,
+        }
+    }
+
+    /// Updates nested-waiter and deadlock bookkeeping after `waiter` leaves the queue.
+    const fn waiter_removed(&mut self, waiter: PoolWaiter) {
+        if waiter.is_nested {
+            self.nested_waiters = self.nested_waiters.saturating_sub(1);
+        }
+        if self.nested_waiters < self.capacity {
+            self.deadlock_active = false;
         }
     }
 }
@@ -1005,12 +996,7 @@ impl ConnPool {
         let (_, state) = self.lane_mut(conn.lane);
         if let Some(waiter) = state.wait_queue.pop_front() {
             ctx.cancel_timer(waiter.timer);
-            if waiter.is_nested {
-                state.nested_waiters = state.nested_waiters.saturating_sub(1);
-            }
-            if state.nested_waiters < state.capacity {
-                state.deadlock_active = false;
-            }
+            state.waiter_removed(waiter);
             ctx.send_to(
                 app_id,
                 PoolMsg::ConnGranted {
@@ -1038,26 +1024,16 @@ impl ConnPool {
             .wait_queue
             .iter()
             .position(|w| w.req_id == req_id && w.is_nested == is_nested);
-        if let Some(idx) = pos {
-            if let Some(removed) = state.wait_queue.remove(idx) {
-                if removed.is_nested {
-                    state.nested_waiters = state.nested_waiters.saturating_sub(1);
-                }
-                if state.nested_waiters < state.capacity {
-                    state.deadlock_active = false;
-                }
-                ctx.send_to(app_id, PoolMsg::ConnTimedOut { req_id });
-            }
+        if let Some(removed) = pos.and_then(|idx| state.wait_queue.remove(idx)) {
+            state.waiter_removed(removed);
+            ctx.send_to(app_id, PoolMsg::ConnTimedOut { req_id });
         }
     }
 }
 
 impl Agent<PoolMsg> for ConnPool {
     fn on_message(&mut self, ctx: &mut AgentContext<'_, PoolMsg>, msg: &Message<PoolMsg>) {
-        if self.app_id.is_none() {
-            self.app_id = ctx.agent_id("app");
-        }
-        let Some(app_id) = self.app_id else {
+        let Some(app_id) = cached_app_id(&mut self.app_id, ctx) else {
             return;
         };
         match msg.payload {
@@ -1163,14 +1139,43 @@ impl Database {
         }
         area / end_tick.saturating_sub(warmup) as f64
     }
+
+    /// Ends `query_seq` as completed (`ok`) or statement-timed-out, cancels its
+    /// other timer, and reports the result to `app`.
+    fn finish_query(
+        &mut self,
+        ctx: &mut AgentContext<'_, PoolMsg>,
+        app_id: AgentId,
+        now: DiscreteTime,
+        query_seq: u64,
+        ok: bool,
+    ) {
+        self.accumulate_area(now);
+        let Some(q) = self.active.remove(&query_seq) else {
+            return;
+        };
+        let other_timer = if ok {
+            q.timeout_timer
+        } else {
+            Some(q.done_timer)
+        };
+        if let Some(timer) = other_timer {
+            ctx.cancel_timer(timer);
+        }
+        ctx.send_to(
+            app_id,
+            PoolMsg::QueryResult {
+                req_id: q.req_id,
+                ok,
+                exec_ms: now.saturating_sub(q.started_at),
+            },
+        );
+    }
 }
 
 impl Agent<PoolMsg> for Database {
     fn on_message(&mut self, ctx: &mut AgentContext<'_, PoolMsg>, msg: &Message<PoolMsg>) {
-        if self.app_id.is_none() {
-            self.app_id = ctx.agent_id("app");
-        }
-        let Some(app_id) = self.app_id else {
+        let Some(app_id) = cached_app_id(&mut self.app_id, ctx) else {
             return;
         };
         let now = ctx.time();
@@ -1211,34 +1216,10 @@ impl Agent<PoolMsg> for Database {
                 );
             }
             PoolMsg::QueryCompleted { query_seq } => {
-                self.accumulate_area(now);
-                if let Some(q) = self.active.remove(&query_seq) {
-                    if let Some(t) = q.timeout_timer {
-                        ctx.cancel_timer(t);
-                    }
-                    ctx.send_to(
-                        app_id,
-                        PoolMsg::QueryResult {
-                            req_id: q.req_id,
-                            ok: true,
-                            exec_ms: now.saturating_sub(q.started_at),
-                        },
-                    );
-                }
+                self.finish_query(ctx, app_id, now, query_seq, true);
             }
             PoolMsg::StatementTimeoutFired { query_seq } => {
-                self.accumulate_area(now);
-                if let Some(q) = self.active.remove(&query_seq) {
-                    ctx.cancel_timer(q.done_timer);
-                    ctx.send_to(
-                        app_id,
-                        PoolMsg::QueryResult {
-                            req_id: q.req_id,
-                            ok: false,
-                            exec_ms: now.saturating_sub(q.started_at),
-                        },
-                    );
-                }
+                self.finish_query(ctx, app_id, now, query_seq, false);
             }
             PoolMsg::IncomingRequest { .. }
             | PoolMsg::AcquireConn { .. }
@@ -1262,10 +1243,7 @@ struct ExternalRpc {
 
 impl Agent<PoolMsg> for ExternalRpc {
     fn on_message(&mut self, ctx: &mut AgentContext<'_, PoolMsg>, msg: &Message<PoolMsg>) {
-        if self.app_id.is_none() {
-            self.app_id = ctx.agent_id("app");
-        }
-        let Some(app_id) = self.app_id else {
+        let Some(app_id) = cached_app_id(&mut self.app_id, ctx) else {
             return;
         };
         if let PoolMsg::CallRpc { req_id, delay_ms } = msg.payload {
@@ -1390,17 +1368,27 @@ fn quantile_sorted(sorted: &[DiscreteTime], p: f64) -> f64 {
     if p >= 1.0 {
         return sorted[last] as f64;
     }
-    let position = p * last as f64;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lower_index = (position.floor() as usize).min(last);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let upper_index = (position.ceil() as usize).min(last);
-    let a = sorted[lower_index] as f64;
-    if lower_index == upper_index {
+    let (position, lower, upper) = type7_position(p, last);
+    let a = sorted[lower] as f64;
+    if lower == upper {
         return a;
     }
-    let b = sorted[upper_index] as f64;
-    let fraction = (position - lower_index as f64).clamp(0.0, 1.0);
+    type7_lerp(position, lower, a, sorted[upper] as f64)
+}
+
+/// Type-7 interpolation position of `p` over `0..=last` and its floor/ceil indices.
+fn type7_position(p: f64, last: usize) -> (f64, usize, usize) {
+    let position = p * last as f64;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let lower = (position.floor() as usize).min(last);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let upper = (position.ceil() as usize).min(last);
+    (position, lower, upper)
+}
+
+/// Interpolates from `a` (at index `lower`) toward `b` by the fraction of `position` past `lower`.
+fn type7_lerp(position: f64, lower: usize, a: f64, b: f64) -> f64 {
+    let fraction = (position - lower as f64).clamp(0.0, 1.0);
     fraction.mul_add(b - a, a)
 }
 
@@ -1416,19 +1404,18 @@ fn quantile_in_place(values: &mut [DiscreteTime], p: f64, penalty_ms: f64) -> f6
     if p >= 1.0 {
         return values.iter().copied().max().unwrap_or(0) as f64;
     }
-    let position = p * last as f64;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lower_index = (position.floor() as usize).min(last);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let upper_index = (position.ceil() as usize).min(last);
-    let (_, pivot, right) = values.select_nth_unstable(lower_index);
+    let (position, lower, upper) = type7_position(p, last);
+    let (_, pivot, right) = values.select_nth_unstable(lower);
     let a = *pivot as f64;
-    if lower_index == upper_index {
+    if lower == upper {
         return a;
     }
-    let b = right.iter().copied().min().unwrap_or(*pivot) as f64;
-    let fraction = (position - lower_index as f64).clamp(0.0, 1.0);
-    fraction.mul_add(b - a, a)
+    type7_lerp(
+        position,
+        lower,
+        a,
+        right.iter().copied().min().unwrap_or(*pivot) as f64,
+    )
 }
 
 /// Computes the exact incremental weighted mean matching `QuantileSummary::upper_cvar`.
@@ -1478,11 +1465,8 @@ fn all_latency_stats_in_place(values: &mut [DiscreteTime], penalty_ms: f64) -> (
         let cvar95 = if full == 0 {
             values[n - 1] as f64
         } else {
-            let partial = if remainder > 0.0 && full < n {
-                Some((values[n - full - 1] as f64, remainder))
-            } else {
-                None
-            };
+            let partial =
+                (remainder > 0.0 && full < n).then(|| (values[n - full - 1] as f64, remainder));
             weighted_tail_mean(values[n - full..].iter().rev().map(|&v| v as f64), partial)
         };
         return (p50, p99, cvar95);
@@ -1491,41 +1475,26 @@ fn all_latency_stats_in_place(values: &mut [DiscreteTime], penalty_ms: f64) -> (
     let tail_start = n - full;
     let (lower_part, partial_val, tail) = values.select_nth_unstable(tail_start - 1);
     tail.sort_unstable();
-    let partial = if remainder > 0.0 {
-        Some((*partial_val as f64, remainder))
-    } else {
-        None
-    };
+    let partial = (remainder > 0.0).then_some((*partial_val as f64, remainder));
     let cvar95 = weighted_tail_mean(tail.iter().rev().map(|&v| v as f64), partial);
 
     let last = n - 1;
-    let p99_pos = Probability::P99.get() * last as f64;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let p99_lo = (p99_pos.floor() as usize).min(last);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let p99_hi = (p99_pos.ceil() as usize).min(last);
+    let (p99_pos, p99_lo, p99_hi) = type7_position(Probability::P99.get(), last);
     let a99 = tail[p99_lo - tail_start] as f64;
     let p99 = if p99_lo == p99_hi {
         a99
     } else {
-        let b99 = tail[p99_hi - tail_start] as f64;
-        let frac = (p99_pos - p99_lo as f64).clamp(0.0, 1.0);
-        frac.mul_add(b99 - a99, a99)
+        type7_lerp(p99_pos, p99_lo, a99, tail[p99_hi - tail_start] as f64)
     };
 
-    let p50_pos = Probability::P50.get() * last as f64;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let p50_lo = (p50_pos.floor() as usize).min(last);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let p50_hi = (p50_pos.ceil() as usize).min(last);
+    let (p50_pos, p50_lo, p50_hi) = type7_position(Probability::P50.get(), last);
     let (_, p50_pivot, p50_right) = lower_part.select_nth_unstable(p50_lo);
     let a50 = *p50_pivot as f64;
     let p50 = if p50_lo == p50_hi {
         a50
     } else {
         let b50 = p50_right.iter().copied().min().unwrap_or(*p50_pivot) as f64;
-        let frac = (p50_pos - p50_lo as f64).clamp(0.0, 1.0);
-        frac.mul_add(b50 - a50, a50)
+        type7_lerp(p50_pos, p50_lo, a50, b50)
     };
     (p50, p99, cvar95)
 }

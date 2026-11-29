@@ -27,37 +27,37 @@ const DEADLOCK_NESTED_FRACS: [f64; 3] = [0.05, 0.15, 0.30];
 
 /// Boxed error alias for experiment orchestration.
 pub(crate) type DynError = Box<dyn std::error::Error>;
+/// Typed record of one connection-pool trial.
+type PoolRecord = TrialRecord<PoolOutcome, SimulationError>;
 
 /// Runs a batch of trials using `run_parallel` when the `parallel` feature is
 /// enabled, or `run_serial` otherwise, returning records in canonical order.
 fn run_batch(
     seed: MasterSeed,
     trials: impl IntoIterator<Item = TrialSpec<SimSpec>>,
-) -> Result<Vec<TrialRecord<PoolOutcome, SimulationError>>, DynError> {
+) -> Result<Vec<PoolRecord>, DynError> {
     #[cfg(feature = "parallel")]
     {
         use std::num::NonZeroUsize;
         let workers = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
         let config = simul::experiment::ParallelConfig::new(workers, NonZeroUsize::MAX);
-        let records = simul::experiment::run_parallel(
+        Ok(simul::experiment::run_parallel(
             seed,
             trials,
             config,
             || Ok::<(), std::convert::Infallible>(()),
             |_ws, spec, ctx| evaluate_run(spec, ctx),
-        )?;
-        Ok(records)
+        )?)
     }
     #[cfg(not(feature = "parallel"))]
     {
-        let records = simul::experiment::run_serial(seed, trials, evaluate_run)?;
-        Ok(records)
+        Ok(simul::experiment::run_serial(seed, trials, evaluate_run)?)
     }
 }
 
 /// Reduces one metric across a slice of trial records into a [`ScalarSummary`].
 fn reduce_metric(
-    records: &[TrialRecord<PoolOutcome, SimulationError>],
+    records: &[PoolRecord],
     extract: impl Fn(&PoolOutcome) -> f64,
 ) -> Result<ScalarSummary, DynError> {
     let mut reducer = ScalarReducer::default();
@@ -121,10 +121,7 @@ struct SweepPoint {
 }
 
 /// Summarizes a slice of records for `pool_size` into a [`SweepPoint`].
-fn summarize_sweep_slice(
-    pool_size: usize,
-    slice: &[TrialRecord<PoolOutcome, SimulationError>],
-) -> Result<SweepPoint, DynError> {
+fn summarize_sweep_slice(pool_size: usize, slice: &[PoolRecord]) -> Result<SweepPoint, DynError> {
     let tput_s = reduce_metric(slice, |o| o.throughput_rps)?;
     Ok(SweepPoint {
         pool_size,
@@ -367,8 +364,7 @@ pub(crate) fn run_patterns(cfg: &CliConfig) -> Result<(), DynError> {
     let mut tsv = String::from(
         "idx\tlabel\ttput\ttput_ci\tsucc_pct\tsucc_ci\tfast_p99\tfast_p99_ci\tall_p99\tcvar95\twait_p95\texec_p95\tstmt_to_pct\n",
     );
-    for (idx, pat) in patterns.iter().enumerate() {
-        let slice = &records[idx * reps..(idx + 1) * reps];
+    for ((idx, pat), slice) in patterns.iter().enumerate().zip(records.chunks(reps)) {
         let tput = reduce_metric(slice, |o| o.throughput_rps)?;
         let succ = reduce_metric(slice, |o| o.success_rate * 100.0)?;
         let fast = reduce_metric(slice, |o| o.fast_p99_ms)?;
@@ -408,48 +404,34 @@ pub(crate) fn run_patterns(cfg: &CliConfig) -> Result<(), DynError> {
         );
     }
 
-    print_paired_upgrades(&records, &patterns)?;
+    print_paired_upgrades(&records)?;
     maybe_write_tsv(cfg.export_dir.as_deref(), "patterns.tsv", &tsv)?;
     Ok(())
 }
 
 /// Prints paired CRN Student-t CIs and variance-reduction ratios for incremental upgrades.
-fn print_paired_upgrades(
-    records: &[TrialRecord<PoolOutcome, SimulationError>],
-    patterns: &[PatternSpec],
-) -> Result<(), DynError> {
+fn print_paired_upgrades(records: &[PoolRecord]) -> Result<(), DynError> {
     println!("\nPaired CRN incremental deltas (challenger - baseline):");
-    let pairs: [(usize, usize, &str); 4] = [
+    let pairs: [(u64, u64, &str); 4] = [
         (0, 1, "Oversized -> Tuned Pool"),
         (1, 2, "Session -> Transaction "),
         (2, 3, "Shared -> Bulkhead     "),
         (3, 4, "Bulkhead -> +StmtTO    "),
     ];
     for (base_i, chal_i, name) in pairs {
-        let fast_cmp = compare_paired_candidates(
-            records,
-            CandidateId::new(base_i as u64),
-            CandidateId::new(chal_i as u64),
-            |o| o.fast_p99_ms,
-            FailurePolicy::RejectCandidate,
-            NonFinitePolicy::RejectCandidate,
-        )?;
-        let cvar_cmp = compare_paired_candidates(
-            records,
-            CandidateId::new(base_i as u64),
-            CandidateId::new(chal_i as u64),
-            |o| o.cvar95_ms,
-            FailurePolicy::RejectCandidate,
-            NonFinitePolicy::RejectCandidate,
-        )?;
-        let tput_cmp = compare_paired_candidates(
-            records,
-            CandidateId::new(base_i as u64),
-            CandidateId::new(chal_i as u64),
-            |o| o.throughput_rps,
-            FailurePolicy::RejectCandidate,
-            NonFinitePolicy::RejectCandidate,
-        )?;
+        let compare = |metric: fn(&PoolOutcome) -> f64| {
+            compare_paired_candidates(
+                records,
+                CandidateId::new(base_i),
+                CandidateId::new(chal_i),
+                metric,
+                FailurePolicy::RejectCandidate,
+                NonFinitePolicy::RejectCandidate,
+            )
+        };
+        let fast_cmp = compare(|o| o.fast_p99_ms)?;
+        let cvar_cmp = compare(|o| o.cvar95_ms)?;
+        let tput_cmp = compare(|o| o.throughput_rps)?;
         let (f_lo, f_hi) = fast_cmp.ci_95().unwrap_or((0.0, 0.0));
         let (c_lo, c_hi) = cvar_cmp.ci_95().unwrap_or((0.0, 0.0));
         println!(
@@ -464,7 +446,6 @@ fn print_paired_upgrades(
             tput_cmp.difference().mean(),
         );
     }
-    let _ = patterns.len();
     Ok(())
 }
 
@@ -508,7 +489,7 @@ pub(crate) fn run_deadlock(cfg: &CliConfig) -> Result<(), DynError> {
 fn report_deadlock(
     cfg: &CliConfig,
     specs: &[(usize, f64, SimSpec)],
-    records: &[TrialRecord<PoolOutcome, SimulationError>],
+    records: &[PoolRecord],
 ) -> Result<(), DynError> {
     let reps = cfg.reps as usize;
     println!(
@@ -528,10 +509,11 @@ fn report_deadlock(
     let mut tsv = String::from(
         "pool_size\tp05_pct\tp05_lo\tp05_hi\tp15_pct\tp15_lo\tp15_hi\tp30_pct\tp30_lo\tp30_hi\tp30_ttd_ms\n",
     );
-    let mut forensic_candidate: Option<(SimSpec, TrialRecord<PoolOutcome, SimulationError>)> = None;
+    let mut forensic_candidate: Option<(SimSpec, PoolRecord)> = None;
 
     for (row_idx, &size) in DEADLOCK_POOL_SIZES.iter().enumerate() {
-        let mut cells = Vec::with_capacity(3);
+        let mut row = format!("{size:>4}");
+        let _ = write!(tsv, "{size}");
         let mut ttd30 = f64::NAN;
         for col_idx in 0..3 {
             let cand_idx = row_idx * 3 + col_idx;
@@ -541,7 +523,11 @@ fn report_deadlock(
                     .iter()
                     .map(|r| r.result.as_ref().is_ok_and(|o| o.deadlocked)),
             )?;
-            cells.push(summary);
+            let rate = summary.rate() * 100.0;
+            let lo = summary.wilson_lower() * 100.0;
+            let hi = summary.wilson_upper() * 100.0;
+            let _ = write!(row, " | {rate:>5.1}% [{lo:>4.1}%, {hi:>5.1}%]");
+            let _ = write!(tsv, "\t{rate:.3}\t{lo:.3}\t{hi:.3}");
             if col_idx == 2 {
                 let ticks: Vec<f64> = slice
                     .iter()
@@ -566,34 +552,9 @@ fn report_deadlock(
         } else {
             "       n/a".to_owned()
         };
-        println!(
-            "{:>4} | {:>5.1}% [{:>4.1}%, {:>5.1}%] | {:>5.1}% [{:>4.1}%, {:>5.1}%] | {:>5.1}% [{:>4.1}%, {:>5.1}%] | {ttd_str}",
-            size,
-            cells[0].rate() * 100.0,
-            cells[0].wilson_lower() * 100.0,
-            cells[0].wilson_upper() * 100.0,
-            cells[1].rate() * 100.0,
-            cells[1].wilson_lower() * 100.0,
-            cells[1].wilson_upper() * 100.0,
-            cells[2].rate() * 100.0,
-            cells[2].wilson_lower() * 100.0,
-            cells[2].wilson_upper() * 100.0,
-        );
+        println!("{row} | {ttd_str}");
         let ttd_val = if ttd30.is_finite() { ttd30 } else { -1.0 };
-        let _ = writeln!(
-            tsv,
-            "{size}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.1}",
-            cells[0].rate() * 100.0,
-            cells[0].wilson_lower() * 100.0,
-            cells[0].wilson_upper() * 100.0,
-            cells[1].rate() * 100.0,
-            cells[1].wilson_lower() * 100.0,
-            cells[1].wilson_upper() * 100.0,
-            cells[2].rate() * 100.0,
-            cells[2].wilson_lower() * 100.0,
-            cells[2].wilson_upper() * 100.0,
-            ttd_val
-        );
+        let _ = writeln!(tsv, "\t{ttd_val:.1}");
     }
 
     maybe_write_tsv(cfg.export_dir.as_deref(), "deadlock.tsv", &tsv)?;
@@ -605,10 +566,7 @@ fn report_deadlock(
 
 /// Runs a two-pass windowed forensic replay of one deadlocked replication and
 /// optionally writes Perfetto Chrome Trace JSON to `SIMUL_PERFETTO_OUT`.
-fn run_forensic_deadlock_replay(
-    spec: SimSpec,
-    record: &TrialRecord<PoolOutcome, SimulationError>,
-) -> Result<(), DynError> {
+fn run_forensic_deadlock_replay(spec: SimSpec, record: &PoolRecord) -> Result<(), DynError> {
     let outcome = record
         .result
         .as_ref()
@@ -622,20 +580,17 @@ fn run_forensic_deadlock_replay(
         ReplayWindow::new(start, Some(dl_tick + 1)),
         |ctx| build_simulation(&spec, ctx),
     )?;
-    let mut sent = 0_usize;
-    let mut cancelled = 0_usize;
-    let mut halted = 0_usize;
-    for ev in report.trace.events() {
-        match ev.kind {
-            TraceEventKind::MessageSent { .. } => sent += 1,
-            TraceEventKind::TimerCancelled { .. } => cancelled += 1,
-            TraceEventKind::HaltInterrupt { .. } => halted += 1,
-            TraceEventKind::MessageDelivered { .. }
-            | TraceEventKind::MessageConsumed { .. }
-            | TraceEventKind::AgentSlept { .. }
-            | TraceEventKind::AgentWoke => {}
-        }
-    }
+    let count = |kind: fn(&TraceEventKind) -> bool| {
+        report
+            .trace
+            .events()
+            .iter()
+            .filter(|ev| kind(&ev.kind))
+            .count()
+    };
+    let sent = count(|k| matches!(k, TraceEventKind::MessageSent { .. }));
+    let cancelled = count(|k| matches!(k, TraceEventKind::TimerCancelled { .. }));
+    let halted = count(|k| matches!(k, TraceEventKind::HaltInterrupt { .. }));
     let perfetto = report.trace.to_perfetto_json();
     println!(
         "\nTwo-pass forensic replay (pool_size={}, nested={:.0}%, deadlock @ t={}ms):",
@@ -793,8 +748,9 @@ pub(crate) fn run_optimize(cfg: &CliConfig) -> Result<(), DynError> {
         }
         let records = run_batch(seed, trials)?;
         let mut feedback = Vec::with_capacity(decoded.len());
-        for (idx, (cid, pt, policy)) in decoded.into_iter().enumerate() {
-            let slice = &records[idx * eval_reps as usize..(idx + 1) * eval_reps as usize];
+        for ((cid, pt, policy), slice) in
+            decoded.into_iter().zip(records.chunks(eval_reps as usize))
+        {
             let fast_p99 = reduce_metric(slice, |o| o.fast_p99_ms)?.mean();
             let succ = reduce_metric(slice, |o| o.success_rate)?.mean();
             let all_p99 = reduce_metric(slice, |o| o.p99_ms)?.mean();
@@ -868,41 +824,34 @@ fn report_pareto(
     let mut front_tsv = all_tsv.clone();
     for row in all_evals {
         let is_front = frontier_rows.iter().any(|f| f.cid == row.cid);
-        let line = format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\n",
-            row.cid.value(),
-            row.policy.pooling.label(),
-            row.policy.bulkhead.label(),
-            row.policy.pool_size,
-            row.policy.slow_cap,
-            row.policy.acquire_timeout_ms,
-            row.fast_p99,
-            row.succ * 100.0,
-            row.all_p99,
-            row.tput,
-            u8::from(is_front)
-        );
-        all_tsv.push_str(&line);
+        push_pareto_row(&mut all_tsv, row, is_front);
     }
     for row in &frontier_rows {
-        let _ = writeln!(
-            front_tsv,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t1",
-            row.cid.value(),
-            row.policy.pooling.label(),
-            row.policy.bulkhead.label(),
-            row.policy.pool_size,
-            row.policy.slow_cap,
-            row.policy.acquire_timeout_ms,
-            row.fast_p99,
-            row.succ * 100.0,
-            row.all_p99,
-            row.tput
-        );
+        push_pareto_row(&mut front_tsv, row, true);
     }
     maybe_write_tsv(cfg.export_dir.as_deref(), "pareto_all.tsv", &all_tsv)?;
     maybe_write_tsv(cfg.export_dir.as_deref(), "pareto_frontier.tsv", &front_tsv)?;
     Ok(())
+}
+
+/// Appends one Pareto TSV row for `row` with its frontier flag.
+fn push_pareto_row(tsv: &mut String, row: &OptEval, is_front: bool) {
+    let p = row.policy;
+    let _ = writeln!(
+        tsv,
+        "{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}",
+        row.cid.value(),
+        p.pooling.label(),
+        p.bulkhead.label(),
+        p.pool_size,
+        p.slow_cap,
+        p.acquire_timeout_ms,
+        row.fast_p99,
+        row.succ * 100.0,
+        row.all_p99,
+        row.tput,
+        u8::from(is_front)
+    );
 }
 
 /// Computes average fractional ranks (1-based) for Spearman rank correlation.
@@ -1091,8 +1040,7 @@ pub(crate) fn run_sensitivity(cfg: &CliConfig) -> Result<(), DynError> {
     let mut y_p99 = Vec::with_capacity(n_pts);
     let mut y_fast = Vec::with_capacity(n_pts);
     let mut y_to = Vec::with_capacity(n_pts);
-    for idx in 0..n_pts {
-        let slice = &records[idx * eval_reps as usize..(idx + 1) * eval_reps as usize];
+    for slice in records.chunks(eval_reps as usize) {
         y_p99.push(reduce_metric(slice, |o| o.p99_ms)?.mean());
         y_fast.push(reduce_metric(slice, |o| o.fast_p99_ms)?.mean());
         y_to.push(reduce_metric(slice, |o| o.timeout_rate)?.mean());
