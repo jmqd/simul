@@ -1021,7 +1021,11 @@ impl TrialContext {
     }
 
     /// Derives this trial's common-random or candidate-independent seed.
-    #[inline]
+    #[allow(
+        clippy::inline_always,
+        reason = "constant streams must fold the prefix table lookup and copy lengths"
+    )]
+    #[inline(always)]
     fn trial_seed(self, stream: TrialStream, tag: &str, common: bool) -> DerivedSeed {
         let ReplayKey {
             master_seed,
