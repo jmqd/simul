@@ -23,6 +23,14 @@ fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| panic!("{error}"))
 }
 
+/// The agent named `name`, which must exist and be an `A`.
+fn agent_as<'a, A: Agent<M> + 'static, M>(simulation: &'a Simulation<M>, name: &str) -> &'a A {
+    simulation
+        .find_by_name(name)
+        .and_then(SimulationAgent::downcast_ref)
+        .unwrap_or_else(|| panic!("{name} must exist with the expected type"))
+}
+
 fn proactive_agent_boxed<M>(name: &str, agent: Box<dyn Agent<M>>) -> AgentInitializer<M> {
     AgentInitializer {
         agent,
@@ -1179,11 +1187,7 @@ fn delayed_run(halt_at: u64) -> Simulation<u8> {
 }
 
 fn inbox(simulation: &Simulation<u8>) -> Vec<(u64, u8, u64)> {
-    simulation
-        .find_by_name("inbox")
-        .and_then(|agent| agent.downcast_ref::<Inbox>())
-        .map(|inbox| inbox.0.clone())
-        .unwrap_or_default()
+    agent_as::<Inbox, _>(simulation, "inbox").0.clone()
 }
 
 #[test]
@@ -1499,6 +1503,13 @@ impl Agent<&'static str> for TimeoutAgent {
     }
 }
 
+/// What the `TimeoutAgent` named "worker" received.
+fn received<'a>(
+    simulation: &'a Simulation<&'static str>,
+) -> &'a [(simul::DiscreteTime, &'static str)] {
+    &agent_as::<TimeoutAgent, _>(simulation, "worker").received
+}
+
 #[test]
 fn cancellable_timers_prevent_delivery_including_next_tick_and_same_tick() {
     // Schedule timeout for tick 10 at tick 0; complete at tick 9 (just before arrival at 10).
@@ -1510,10 +1521,8 @@ fn cancellable_timers_prevent_delivery_including_next_tick_and_same_tick() {
         .build_or_panic();
     sim.run_until(9);
     assert_eq!(1, sim.in_flight().len());
-    let pending = sim
-        .find_by_name("worker")
-        .and_then(|a| a.downcast_ref::<TimeoutAgent>())
-        .and_then(|w| w.pending)
+    let pending = agent_as::<TimeoutAgent, _>(&sim, "worker")
+        .pending
         .unwrap_or_else(|| panic!("expected pending timer"));
     assert!(sim.is_timer_pending(pending));
 
@@ -1527,12 +1536,7 @@ fn cancellable_timers_prevent_delivery_including_next_tick_and_same_tick() {
         .push_back(Message::new(9, "complete"));
     branch_a.run();
     assert_eq!(0, branch_a.in_flight().len());
-    let a_received = &branch_a
-        .find_by_name("worker")
-        .and_then(|a| a.downcast_ref::<TimeoutAgent>())
-        .unwrap_or_else(|| panic!("worker"))
-        .received;
-    assert_eq!(&[(0, "start"), (9, "complete")], a_received.as_slice());
+    assert_eq!(&[(0, "start"), (9, "complete")], received(&branch_a));
 
     // Branch B: cancel directly on Simulation between runs.
     let mut branch_b = sim.clone();
@@ -1540,21 +1544,11 @@ fn cancellable_timers_prevent_delivery_including_next_tick_and_same_tick() {
     assert!(!branch_b.cancel_timer(pending));
     assert!(!branch_b.is_timer_pending(pending));
     branch_b.run();
-    let b_received = &branch_b
-        .find_by_name("worker")
-        .and_then(|a| a.downcast_ref::<TimeoutAgent>())
-        .unwrap_or_else(|| panic!("worker"))
-        .received;
-    assert_eq!(&[(0, "start")], b_received.as_slice());
+    assert_eq!(&[(0, "start")], received(&branch_b));
 
     // Original trunk still delivers the timeout at tick 10.
     sim.run();
-    let trunk_received = &sim
-        .find_by_name("worker")
-        .and_then(|a| a.downcast_ref::<TimeoutAgent>())
-        .unwrap_or_else(|| panic!("worker"))
-        .received;
-    assert_eq!(&[(0, "start"), (10, "timeout")], trunk_received.as_slice());
+    assert_eq!(&[(0, "start"), (10, "timeout")], received(&sim));
 
     // Same-tick cancellation suppresses both delay == 1 and delay > 1 timers.
     let mut same_tick = Simulation::builder(Halt::AtTime(10))
@@ -1565,15 +1559,7 @@ fn cancellable_timers_prevent_delivery_including_next_tick_and_same_tick() {
         .build_or_panic();
     same_tick.run();
     assert_eq!(0, same_tick.in_flight().len());
-    let same_received = &same_tick
-        .find_by_name("worker")
-        .and_then(|a| a.downcast_ref::<TimeoutAgent>())
-        .unwrap_or_else(|| panic!("worker"))
-        .received;
-    assert_eq!(
-        &[(0, "start_and_cancel_same_tick")],
-        same_received.as_slice()
-    );
+    assert_eq!(&[(0, "start_and_cancel_same_tick")], received(&same_tick));
 }
 
 #[test]
@@ -1593,12 +1579,7 @@ fn cancelled_timer_does_not_defeat_quiet_tick_skipping_or_sparse_scheduling() {
     let mut sim = builder.build_or_panic();
     sim.run();
     assert_eq!(10_000_000, sim.time());
-    let received = &sim
-        .find_by_name("worker")
-        .and_then(|a| a.downcast_ref::<TimeoutAgent>())
-        .unwrap_or_else(|| panic!("worker"))
-        .received;
-    assert_eq!(&[(0, "start"), (1, "complete")], received.as_slice());
+    assert_eq!(&[(0, "start"), (1, "complete")], received(&sim));
 }
 
 #[test]
@@ -1678,6 +1659,15 @@ impl Agent<u32> for BatchWorker {
     }
 }
 
+/// The `(tick, payload)` of each message the `BatchWorker` named "worker" saw.
+fn seen_times(simulation: &Simulation<u32>) -> Vec<(simul::DiscreteTime, u32)> {
+    agent_as::<BatchWorker, _>(simulation, "worker")
+        .seen
+        .iter()
+        .map(|&(t, p, _)| (t, p))
+        .collect()
+}
+
 #[test]
 fn multi_message_drain_handles_bursts_limits_sleep_in_progress_and_sparse_mode() {
     use simul::agent::MessageDrain;
@@ -1695,10 +1685,7 @@ fn multi_message_drain_handles_bursts_limits_sleep_in_progress_and_sparse_mode()
         .queue_depth_metrics(true)
         .build_or_panic();
     all_sim.run();
-    let all_worker = all_sim
-        .find_by_name("worker")
-        .and_then(|a| a.downcast_ref::<BatchWorker>())
-        .unwrap_or_else(|| panic!("worker"));
+    let all_worker = agent_as::<BatchWorker, _>(&all_sim, "worker");
     assert_eq!(5, all_worker.seen.len());
     assert!(all_worker.seen.iter().all(|(t, _, _)| *t == 0));
     let unique_draws: std::collections::BTreeSet<u64> =
@@ -1720,14 +1707,7 @@ fn multi_message_drain_handles_bursts_limits_sleep_in_progress_and_sparse_mode()
         )
         .build_or_panic();
     bounded.run();
-    let bounded_times: Vec<(simul::DiscreteTime, u32)> = bounded
-        .find_by_name("worker")
-        .and_then(|a| a.downcast_ref::<BatchWorker>())
-        .unwrap_or_else(|| panic!("worker"))
-        .seen
-        .iter()
-        .map(|&(t, p, _)| (t, p))
-        .collect();
+    let bounded_times = seen_times(&bounded);
     assert_eq!(vec![(0, 0), (0, 1), (1, 2), (1, 3), (2, 4)], bounded_times);
 }
 
@@ -1750,14 +1730,7 @@ fn multi_message_drain_stops_on_sleep_or_in_progress_and_matches_sparse_mode() {
         )
         .build_or_panic();
     controlled.run();
-    let controlled_times: Vec<(simul::DiscreteTime, u32)> = controlled
-        .find_by_name("worker")
-        .and_then(|a| a.downcast_ref::<BatchWorker>())
-        .unwrap_or_else(|| panic!("worker"))
-        .seen
-        .iter()
-        .map(|&(t, p, _)| (t, p))
-        .collect();
+    let controlled_times = seen_times(&controlled);
     // Tick 0: 0 (Done), 1 (Done + sleep_for(3) -> stops drain, wakes at tick 3).
     // Tick 3: 2 (Done), 3 (InProgress -> pushed back, stops drain).
     // Tick 4: 3 (Done), 4 (Done).
@@ -1787,14 +1760,7 @@ fn multi_message_drain_stops_on_sleep_or_in_progress_and_matches_sparse_mode() {
     }
     let mut sparse = sparse_builder.build_or_panic();
     sparse.run();
-    let sparse_times: Vec<(simul::DiscreteTime, u32)> = sparse
-        .find_by_name("worker")
-        .and_then(|a| a.downcast_ref::<BatchWorker>())
-        .unwrap_or_else(|| panic!("worker"))
-        .seen
-        .iter()
-        .map(|&(t, p, _)| (t, p))
-        .collect();
+    let sparse_times = seen_times(&sparse);
     assert_eq!(controlled_times, sparse_times);
 }
 
