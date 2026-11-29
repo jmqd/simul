@@ -461,7 +461,7 @@ fn fault_scenarios(quick: bool) -> Vec<(String, Config)> {
         start,
         end: start + ticks(seconds),
     };
-    let plans: Vec<(&str, FaultPlan)> = vec![
+    let mut plans: Vec<(&str, FaultPlan)> = vec![
         (
             "source resets replication connection",
             FaultPlan {
@@ -505,11 +505,9 @@ fn fault_scenarios(quick: bool) -> Vec<(String, Config)> {
             },
         ),
     ];
-    let plans = if quick {
-        plans.into_iter().take(2).collect()
-    } else {
-        plans
-    };
+    if quick {
+        plans.truncate(2);
+    }
     plans
         .into_iter()
         .map(|(name, faults)| {
@@ -903,21 +901,16 @@ fn main() {
         suites.push((scenarios, options.reps));
     }
 
+    // `run_suites` returns one result group per suite, in suite order.
     let mut results = run_suites(&suites).into_iter();
     if let Some(scenarios) = cdc.as_deref() {
-        if let Some(cdc_results) = results.next() {
-            print_cdc(&cdc_results, scenarios);
-        }
+        print_cdc(&results.next().unwrap_or_default(), scenarios);
     }
     if copy.is_some() {
-        if let Some(copy_results) = results.next() {
-            print_copy(&copy_results);
-        }
+        print_copy(&results.next().unwrap_or_default());
     }
     if let Some(scenarios) = faults.as_deref() {
-        if let Some(faults_results) = results.next() {
-            print_faults(&faults_results, scenarios);
-        }
+        print_faults(&results.next().unwrap_or_default(), scenarios);
     }
 }
 
