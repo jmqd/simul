@@ -689,49 +689,18 @@ pub struct ForensicReport<M> {
 /// # Ok::<(), simul::SimulationError>(())
 /// ```
 #[must_use]
-pub fn forensic_replay<M>(
-    mut simulation: Simulation<M>,
-    window: ReplayWindow,
-) -> ForensicReport<M> {
-    simulation.disable_trace();
-    if window.start > simulation.time() {
-        simulation.run_until(window.start);
-    }
-    let trace_started_at = simulation.time();
-    simulation.enable_trace();
-    finish_forensic_window(&mut simulation, window.end);
-    let ended_at = simulation.time();
-    let trace = simulation.take_trace().unwrap_or_default();
-    ForensicReport {
-        simulation,
-        trace,
-        trace_started_at,
-        ended_at,
-    }
+pub fn forensic_replay<M>(simulation: Simulation<M>, window: ReplayWindow) -> ForensicReport<M> {
+    forensic_replay_traced(simulation, window, Simulation::enable_trace)
 }
 
 /// Like [`forensic_replay`], also recording a `Debug` summary of each sent
 /// message payload inside the trace window.
 #[must_use]
 pub fn forensic_replay_with_payloads<M: std::fmt::Debug>(
-    mut simulation: Simulation<M>,
+    simulation: Simulation<M>,
     window: ReplayWindow,
 ) -> ForensicReport<M> {
-    simulation.disable_trace();
-    if window.start > simulation.time() {
-        simulation.run_until(window.start);
-    }
-    let trace_started_at = simulation.time();
-    simulation.enable_trace_with_payloads();
-    finish_forensic_window(&mut simulation, window.end);
-    let ended_at = simulation.time();
-    let trace = simulation.take_trace().unwrap_or_default();
-    ForensicReport {
-        simulation,
-        trace,
-        trace_started_at,
-        ended_at,
-    }
+    forensic_replay_traced(simulation, window, Simulation::enable_trace_with_payloads)
 }
 
 /// Reconstructs a trial from its [`ReplayKey`], builds the simulation via
@@ -745,9 +714,8 @@ pub fn forensic_replay_trial<M, E>(
     window: ReplayWindow,
     build: impl FnOnce(&TrialContext) -> Result<Simulation<M>, E>,
 ) -> Result<ForensicReport<M>, E> {
-    let context = TrialContext::from_replay_key(replay);
-    let simulation = build(&context)?;
-    Ok(forensic_replay(simulation, window))
+    build(&TrialContext::from_replay_key(replay))
+        .map(|simulation| forensic_replay(simulation, window))
 }
 
 /// Like [`forensic_replay_trial`], also recording `Debug`-formatted payloads
@@ -761,20 +729,37 @@ pub fn forensic_replay_trial_with_payloads<M: std::fmt::Debug, E>(
     window: ReplayWindow,
     build: impl FnOnce(&TrialContext) -> Result<Simulation<M>, E>,
 ) -> Result<ForensicReport<M>, E> {
-    let context = TrialContext::from_replay_key(replay);
-    let simulation = build(&context)?;
-    Ok(forensic_replay_with_payloads(simulation, window))
+    build(&TrialContext::from_replay_key(replay))
+        .map(|simulation| forensic_replay_with_payloads(simulation, window))
 }
 
-/// Runs the active trace window to `end` or completion when the simulation has
-/// not already completed during fast-forward.
-fn finish_forensic_window<M>(simulation: &mut Simulation<M>, end: Option<DiscreteTime>) {
+/// Fast-forwards untraced to `window.start`, turns tracing on with `enable`,
+/// and runs the window to `window.end` or completion.
+fn forensic_replay_traced<M>(
+    mut simulation: Simulation<M>,
+    window: ReplayWindow,
+    enable: fn(&mut Simulation<M>),
+) -> ForensicReport<M> {
+    simulation.disable_trace();
+    if window.start > simulation.time() {
+        simulation.run_until(window.start);
+    }
+    let trace_started_at = simulation.time();
+    enable(&mut simulation);
     if simulation.mode() != SimulationMode::Completed {
-        if let Some(until) = end {
+        if let Some(until) = window.end {
             simulation.run_until(until);
         } else {
             simulation.run();
         }
+    }
+    let ended_at = simulation.time();
+    let trace = simulation.take_trace().unwrap_or_default();
+    ForensicReport {
+        simulation,
+        trace,
+        trace_started_at,
+        ended_at,
     }
 }
 
