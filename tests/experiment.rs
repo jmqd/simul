@@ -1,6 +1,6 @@
 use simul::experiment::{
-    CandidateId, MasterSeed, ReplicationId, RunError, TrialContext, TrialId, TrialSpec,
-    TrialStream, run_serial, run_serial_bounded,
+    CandidateId, MasterSeed, ReplicationId, RunError, TrialContext, TrialId, TrialRecord,
+    TrialSpec, TrialStream, run_serial, run_serial_bounded,
 };
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
@@ -39,6 +39,14 @@ fn samples(context: &TrialContext) -> [u64; 3] {
     ]
 }
 
+/// Serial records of `samples` for every trial.
+fn sampled() -> Vec<TrialRecord<[u64; 3], Infallible>> {
+    run_serial(MASTER_SEED, trials(), |_, context| {
+        Ok::<_, Infallible>(samples(context))
+    })
+    .unwrap_or_else(|error| panic!("sampling run failed: {error:?}"))
+}
+
 #[test]
 fn serial_records_are_canonical_and_preserve_trial_errors() {
     let mut evaluated = Vec::new();
@@ -49,11 +57,8 @@ fn serial_records_are_canonical_and_preserve_trial_errors() {
         } else {
             Ok(*candidate * 10)
         }
-    });
-    let records = match records {
-        Ok(records) => records,
-        Err(error) => panic!("serial run failed: {error:?}"),
-    };
+    })
+    .unwrap_or_else(|error| panic!("serial run failed: {error:?}"));
     let expected = [(2, 0), (2, 1), (8, 0), (8, 1)].map(|(candidate, replication)| {
         TrialId::new(CandidateId::new(candidate), ReplicationId::new(replication))
     });
@@ -73,12 +78,7 @@ fn serial_records_are_canonical_and_preserve_trial_errors() {
 
 #[test]
 fn common_random_streams_separate_holdout_and_reconstruct_replay() {
-    let records = match run_serial(MASTER_SEED, trials(), |_, context| {
-        Ok::<_, Infallible>(samples(context))
-    }) {
-        Ok(records) => records,
-        Err(error) => panic!("sampling run failed: {error:?}"),
-    };
+    let records = sampled();
     let draws: Vec<_> = records
         .iter()
         .map(|record| match record.result {
@@ -167,6 +167,24 @@ mod parallel {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn pool(workers: usize, limit: usize) -> ParallelExecutor {
+        ParallelExecutor::new(ParallelConfig::new(nonzero(workers), nonzero(limit)))
+            .unwrap_or_else(|error| panic!("pool construction failed: {error:?}"))
+    }
+
+    /// Asserts a batch on `executor` matches the serial run of `samples`.
+    fn assert_recovers<W: Send>(
+        executor: &ParallelExecutor,
+        init_worker: impl FnMut() -> Result<W, Infallible>,
+    ) {
+        let recovered = executor
+            .run(MASTER_SEED, trials(), init_worker, |_, _, context| {
+                Ok::<_, Infallible>(samples(context))
+            })
+            .unwrap_or_else(|error| panic!("recovery failed: {error:?}"));
+        assert_eq!(sampled(), recovered);
+    }
+
     #[test]
     fn parallel_and_reused_executor_match_serial_across_requested_worker_counts() {
         let evaluate = |candidate: &u64, context: &TrialContext| {
@@ -176,10 +194,8 @@ mod parallel {
                 Ok(samples(context))
             }
         };
-        let serial = match run_serial(MASTER_SEED, trials(), evaluate) {
-            Ok(records) => records,
-            Err(error) => panic!("serial run failed: {error:?}"),
-        };
+        let serial = run_serial(MASTER_SEED, trials(), evaluate)
+            .unwrap_or_else(|error| panic!("serial run failed: {error:?}"));
         for workers in [1, 2, 8] {
             let parallel = run_parallel(
                 MASTER_SEED,
@@ -191,14 +207,10 @@ mod parallel {
                     *scratch = result;
                     Ok::<_, u64>(*scratch)
                 },
-            );
-            let parallel = match parallel {
-                Ok(records) => records,
-                Err(error) => panic!("parallel run failed: {error:?}"),
-            };
+            )
+            .unwrap_or_else(|error| panic!("parallel run failed: {error:?}"));
             assert_eq!(parallel, serial);
-            let executor = ParallelExecutor::new(ParallelConfig::new(nonzero(workers), nonzero(4)))
-                .unwrap_or_else(|error| panic!("pool construction failed: {error:?}"));
+            let executor = pool(workers, 4);
             let capacity = std::thread::available_parallelism()
                 .map_or(1, NonZeroUsize::get)
                 .min(workers);
@@ -235,8 +247,7 @@ mod parallel {
         let factories = AtomicUsize::new(0);
         let evaluations = AtomicUsize::new(0);
         for (batch, limit) in [(vec![trial(2, 0), trial(2, 0)], 4), (trials().to_vec(), 3)] {
-            let executor = ParallelExecutor::new(ParallelConfig::new(nonzero(2), nonzero(limit)))
-                .unwrap_or_else(|error| panic!("pool construction failed: {error:?}"));
+            let executor = pool(2, limit);
             let result = executor.run(
                 MASTER_SEED,
                 batch,
@@ -273,8 +284,7 @@ mod parallel {
         let workers = std::thread::available_parallelism()
             .map_or(1, NonZeroUsize::get)
             .min(2);
-        let executor = ParallelExecutor::new(ParallelConfig::new(nonzero(2), nonzero(4)))
-            .unwrap_or_else(|error| panic!("pool construction failed: {error:?}"));
+        let executor = pool(2, 4);
         for fail_at in 0..workers {
             let mut factories = 0;
             let evaluations = AtomicUsize::new(0);
@@ -304,19 +314,7 @@ mod parallel {
             assert_eq!(factories, fail_at + 1);
             assert_eq!(evaluations.load(Ordering::SeqCst), 0);
             assert_eq!(fail_at, dropped.load(Ordering::SeqCst));
-            let recovered = executor
-                .run(
-                    MASTER_SEED,
-                    trials(),
-                    || Ok::<_, Infallible>(()),
-                    |(), _, context| Ok::<_, Infallible>(samples(context)),
-                )
-                .unwrap_or_else(|error| panic!("recovery failed: {error:?}"));
-            let serial = run_serial(MASTER_SEED, trials(), |_, context| {
-                Ok::<_, Infallible>(samples(context))
-            })
-            .unwrap_or_else(|error| panic!("serial run failed: {error:?}"));
-            assert_eq!(serial, recovered);
+            assert_recovers(&executor, || Ok::<_, Infallible>(()));
         }
     }
 
@@ -337,8 +335,7 @@ mod parallel {
 
     #[test]
     fn executor_reuses_threads_with_fresh_workspaces_across_empty_batches() {
-        let executor = ParallelExecutor::new(ParallelConfig::new(nonzero(1), nonzero(4)))
-            .unwrap_or_else(|error| panic!("pool construction failed: {error:?}"));
+        let executor = pool(1, 4);
         let caller = std::thread::current().id();
         let mut thread = None;
         let mut factories = 0;
@@ -379,8 +376,7 @@ mod parallel {
     fn executor_factory_panic_prevents_evaluation_and_allows_reuse() {
         let mut factories = 0;
         let evaluations = AtomicUsize::new(0);
-        let executor = ParallelExecutor::new(ParallelConfig::new(nonzero(1), nonzero(4)))
-            .unwrap_or_else(|error| panic!("pool construction failed: {error:?}"));
+        let executor = pool(1, 4);
         let result = executor.run(
             MASTER_SEED,
             trials(),
@@ -399,27 +395,14 @@ mod parallel {
         ));
         assert_eq!(factories, 1);
         assert_eq!(evaluations.load(Ordering::SeqCst), 0);
-        let recovered = executor
-            .run(
-                MASTER_SEED,
-                trials(),
-                || Ok::<_, Infallible>(()),
-                |(), _, context| Ok::<_, Infallible>(samples(context)),
-            )
-            .unwrap_or_else(|error| panic!("recovery failed: {error:?}"));
-        let serial = run_serial(MASTER_SEED, trials(), |_, context| {
-            Ok::<_, Infallible>(samples(context))
-        })
-        .unwrap_or_else(|error| panic!("serial run failed: {error:?}"));
-        assert_eq!(serial, recovered);
+        assert_recovers(&executor, || Ok::<_, Infallible>(()));
     }
 
     #[cfg(panic = "unwind")]
     #[test]
     fn executor_workload_panic_discards_partial_results_and_allows_reuse() {
         let evaluations = AtomicUsize::new(0);
-        let executor = ParallelExecutor::new(ParallelConfig::new(nonzero(1), nonzero(4)))
-            .unwrap_or_else(|error| panic!("pool construction failed: {error:?}"));
+        let executor = pool(1, 4);
         let dropped = AtomicUsize::new(0);
         let result = executor.run(
             MASTER_SEED,
@@ -438,19 +421,7 @@ mod parallel {
         ));
         assert_eq!(evaluations.load(Ordering::SeqCst), 2);
         assert_eq!(1, dropped.load(Ordering::SeqCst));
-        let recovered = executor
-            .run(
-                MASTER_SEED,
-                trials(),
-                || Ok::<_, Infallible>(Tracked(&dropped)),
-                |_, _, context| Ok::<_, Infallible>(samples(context)),
-            )
-            .unwrap_or_else(|error| panic!("recovery failed: {error:?}"));
-        let serial = run_serial(MASTER_SEED, trials(), |_, context| {
-            Ok::<_, Infallible>(samples(context))
-        })
-        .unwrap_or_else(|error| panic!("serial run failed: {error:?}"));
-        assert_eq!(serial, recovered);
+        assert_recovers(&executor, || Ok::<_, Infallible>(Tracked(&dropped)));
         assert_eq!(2, dropped.load(Ordering::SeqCst));
     }
 
