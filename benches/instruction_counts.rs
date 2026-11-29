@@ -18,18 +18,15 @@
     clippy::cast_precision_loss
 )]
 
-use rand::{RngExt as _, SeedableRng as _};
 use simul::agent::{
     Agent, AgentContext, AgentInitializer, MessageProcessingStatus, periodic_consumer,
     periodic_producer,
 };
 use simul::experiment::search::{SearchStrategy, SeededRandomSearch, Told, sample_bounded};
 use simul::experiment::{
-    CandidateId, CandidateSummary, CrossEntropyConfig, CrossEntropyDimension,
-    CrossEntropyOptimizer, CrossEntropySample, FailurePolicy, FixedReplications, MasterSeed,
-    MaximizeScalarMean, NonFinitePolicy, ScalarReducer, ScalarSummary, TrialContext, TrialRecord,
-    TrialStream, aggregate_bernoulli, aggregate_scalar, run_serial,
-    simulated_annealing_search_with_rng,
+    CandidateId, CandidateSummary, CrossEntropyOptimizer, FailurePolicy, FixedReplications,
+    MasterSeed, MaximizeScalarMean, NonFinitePolicy, ScalarReducer, ScalarSummary, TrialContext,
+    TrialRecord, TrialStream, aggregate_bernoulli, aggregate_scalar, run_serial,
 };
 use simul::message::Message;
 use simul::{Halt, Simulation, SimulationBuilder};
@@ -37,6 +34,9 @@ use std::convert::Infallible;
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
+
+mod cem;
+use cem::DIMENSIONS;
 
 const SEED: MasterSeed = MasterSeed::from_u64(0x494E_5354_5255_4354);
 
@@ -660,48 +660,6 @@ fn exp_random_search() -> Fingerprint {
         .mix_f64(best.summary.statistics.mean())
 }
 
-const DIMENSIONS: usize = 5;
-const TARGET: [f64; DIMENSIONS] = [0.08, 0.72, 0.24, 0.81, 0.35];
-const SEARCH_EVALUATIONS: usize = 480;
-
-fn optimizer(learning_rate: f64) -> CrossEntropyOptimizer<DIMENSIONS> {
-    CrossEntropyOptimizer::new(
-        CrossEntropyConfig::new([0.5; DIMENSIONS], [0.3; DIMENSIONS])
-            .with_dimensions([
-                CrossEntropyDimension::Circular,
-                CrossEntropyDimension::Linear,
-                CrossEntropyDimension::Linear,
-                CrossEntropyDimension::Linear,
-                CrossEntropyDimension::Linear,
-            ])
-            .with_minimum_standard_deviation([0.005; DIMENSIONS])
-            .with_elite_fraction(0.25)
-            .with_learning_rate(learning_rate),
-    )
-    .expect("valid configuration")
-}
-
-/// Multimodal bounded objective with one circular coordinate.
-fn objective(point: &[f64; DIMENSIONS]) -> f64 {
-    let circular_error = (point[0] - TARGET[0] + 0.5).rem_euclid(1.0) - 0.5;
-    let squared_error = point[1..].iter().zip(&TARGET[1..]).fold(
-        circular_error * circular_error,
-        |sum, (actual, target)| {
-            let difference = actual - target;
-            difference.mul_add(difference, sum)
-        },
-    );
-    let ripple = (point[1] * 24.0).cos() * (point[3] * 18.0).cos();
-    0.03_f64.mul_add(ripple, -squared_error)
-}
-
-fn quadratic_objective(point: &[f64; DIMENSIONS]) -> f64 {
-    -point.iter().zip(TARGET).fold(0.0, |sum, (actual, target)| {
-        let difference = actual - target;
-        difference.mul_add(difference, sum)
-    })
-}
-
 fn optimizer_state(optimizer: &CrossEntropyOptimizer<DIMENSIONS>) -> Fingerprint {
     let best = optimizer.best().map_or(f64::NAN, |sample| sample.score);
     optimizer
@@ -715,66 +673,20 @@ fn optimizer_state(optimizer: &CrossEntropyOptimizer<DIMENSIONS>) -> Fingerprint
 
 /// One ask/evaluate/tell generation of a compile-time population size.
 fn exp_cem_generation<const POPULATION: usize>() -> Fingerprint {
-    let mut optimizer = optimizer(0.6);
-    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-    let mut samples = [CrossEntropySample::new([0.0; DIMENSIONS], f64::NAN); POPULATION];
-    for sample in &mut samples {
-        sample.point = optimizer.ask(&mut rng);
-        sample.score = quadratic_objective(&sample.point);
-    }
-    optimizer.tell(&mut samples).expect("valid population");
-    optimizer_state(&optimizer)
+    optimizer_state(&cem::cross_entropy_generation::<POPULATION>())
 }
 
 /// A complete fixed-budget adaptive CEM search.
 fn exp_cem_search() -> Fingerprint {
-    const POPULATION: usize = 24;
-    let mut optimizer = optimizer(0.6);
-    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-    let mut samples = [CrossEntropySample::new([0.0; DIMENSIONS], f64::NAN); POPULATION];
-    for _ in 0..SEARCH_EVALUATIONS.div_euclid(POPULATION) {
-        for sample in &mut samples {
-            sample.point = optimizer.ask(&mut rng);
-            sample.score = objective(&sample.point);
-        }
-        optimizer.tell(&mut samples).expect("valid population");
-    }
-    optimizer_state(&optimizer)
-}
-
-fn reflect(value: f64) -> f64 {
-    let reflected = value.rem_euclid(2.0);
-    if reflected <= 1.0 {
-        reflected
-    } else {
-        2.0 - reflected
-    }
+    optimizer_state(&cem::cross_entropy_search(0.6))
 }
 
 /// Simulated annealing over the CEM objective at the same evaluation budget.
 fn exp_annealing() -> Fingerprint {
-    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-    let best = simulated_annealing_search_with_rng(
-        &mut rng,
-        |_| [0.5_f64; DIMENSIONS],
-        |current, rng| {
-            let mut proposal = *current;
-            for (dimension, value) in proposal.iter_mut().enumerate() {
-                let perturbed = *value + rng.random_range(-0.15..0.15);
-                *value = if dimension == 0 {
-                    perturbed.rem_euclid(1.0)
-                } else {
-                    reflect(perturbed)
-                };
-            }
-            proposal
-        },
-        objective,
-        |proposal| 0.2 * 0.01_f64.powf(f64::from(proposal) / SEARCH_EVALUATIONS as f64),
-        479,
-    )
-    .expect("finite objective");
-    best.iter().fold(Fingerprint::new(), |fingerprint, &value| {
-        fingerprint.mix_f64(value)
-    })
+    cem::annealing_search()
+        .expect("finite objective")
+        .iter()
+        .fold(Fingerprint::new(), |fingerprint, &value| {
+            fingerprint.mix_f64(value)
+        })
 }
