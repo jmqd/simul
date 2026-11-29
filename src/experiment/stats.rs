@@ -1390,6 +1390,7 @@ mod tests {
 
     #[test]
     fn quantile_and_cvar_match_exact_fixtures() {
+        let p = |value| Probability::new(value).expect("p");
         let summary =
             QuantileReducer::from_results([100.0, 10.0, 40.0, 20.0, 30.0]).expect("valid sample");
         assert_eq!(5, summary.count());
@@ -1397,33 +1398,27 @@ mod tests {
         assert_close(summary.max(), 100.0);
         assert_close(summary.mean(), 40.0);
         assert_close(summary.median(), 30.0);
-        assert_close(summary.quantile(Probability::new(0.25).expect("p")), 20.0);
-        assert_close(summary.quantile(Probability::new(0.75).expect("p")), 40.0);
-        assert_close(summary.quantile(Probability::new(0.0).expect("p")), 10.0);
-        assert_close(summary.quantile(Probability::new(1.0).expect("p")), 100.0);
+        assert_close(summary.quantile(p(0.25)), 20.0);
+        assert_close(summary.quantile(p(0.75)), 40.0);
+        assert_close(summary.quantile(p(0.0)), 10.0);
+        assert_close(summary.quantile(p(1.0)), 100.0);
 
         // Top 20% of 5 samples is exactly 1 sample: 100.0.
-        assert_close(
-            summary.upper_cvar(Probability::new(0.80).expect("p")),
-            100.0,
-        );
+        assert_close(summary.upper_cvar(p(0.80)), 100.0);
         // Top 40% of 5 samples is top 2 samples: (100 + 40) / 2 = 70.0.
-        assert_close(summary.upper_cvar(Probability::new(0.60).expect("p")), 70.0);
+        assert_close(summary.upper_cvar(p(0.60)), 70.0);
         // Top 30% of 5 samples is 1.5 samples: (100 + 0.5 * 40) / 1.5 = 80.0.
-        assert_close(summary.upper_cvar(Probability::new(0.70).expect("p")), 80.0);
+        assert_close(summary.upper_cvar(p(0.70)), 80.0);
         // Full distribution CVaR equals mean.
-        assert_close(summary.upper_cvar(Probability::new(0.0).expect("p")), 40.0);
-        assert_close(summary.upper_cvar(Probability::new(1.0).expect("p")), 100.0);
+        assert_close(summary.upper_cvar(p(0.0)), 40.0);
+        assert_close(summary.upper_cvar(p(1.0)), 100.0);
 
         // Bottom 40% of 5 samples is (10 + 20) / 2 = 15.0.
-        assert_close(summary.lower_cvar(Probability::new(0.40).expect("p")), 15.0);
+        assert_close(summary.lower_cvar(p(0.40)), 15.0);
         // Bottom 30% of 5 samples is (10 + 0.5 * 20) / 1.5 = 40/3.
-        assert_close(
-            summary.lower_cvar(Probability::new(0.30).expect("p")),
-            40.0 / 3.0,
-        );
-        assert_close(summary.lower_cvar(Probability::new(0.0).expect("p")), 10.0);
-        assert_close(summary.lower_cvar(Probability::new(1.0).expect("p")), 40.0);
+        assert_close(summary.lower_cvar(p(0.30)), 40.0 / 3.0);
+        assert_close(summary.lower_cvar(p(0.0)), 10.0);
+        assert_close(summary.lower_cvar(p(1.0)), 40.0);
     }
 
     #[test]
