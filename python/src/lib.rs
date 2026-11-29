@@ -31,6 +31,11 @@ use simul_core::{
     DiscreteTime, Halt, RunOutcome, Simulation, SimulationMode, UnknownDestinationPolicy,
 };
 
+/// Converts any displayable error into a Python `ValueError`.
+fn value_err(err: impl fmt::Display) -> PyErr {
+    PyValueError::new_err(err.to_string())
+}
+
 /// Python object payload carried by simulation messages.
 #[derive(Default)]
 enum PyPayload {
@@ -888,9 +893,7 @@ impl PySimulation {
                     &error_slot,
                 )?);
             }
-            let sim = builder
-                .build()
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            let sim = builder.build().map_err(value_err)?;
             self.built = Some(sim);
         }
         self.built
@@ -1328,9 +1331,7 @@ fn for_each_py_f64(
                 len = list.len();
                 v
             };
-            if let Err(err) = observe(val) {
-                return Err(PyValueError::new_err(err.to_string()));
-            }
+            observe(val).map_err(value_err)?;
             i += 1;
         }
         return Ok(());
@@ -1348,17 +1349,13 @@ fn for_each_py_f64(
             } else {
                 tuple.get_item(i)?.extract::<f64>()?
             };
-            if let Err(err) = observe(val) {
-                return Err(PyValueError::new_err(err.to_string()));
-            }
+            observe(val).map_err(value_err)?;
         }
         return Ok(());
     }
     validate_py_sequence(seq)?;
     for item in seq.try_iter()? {
-        if let Err(err) = observe(item?.extract::<f64>()?) {
-            return Err(PyValueError::new_err(err.to_string()));
-        }
+        observe(item?.extract::<f64>()?).map_err(value_err)?;
     }
     Ok(())
 }
@@ -1549,9 +1546,7 @@ impl PyScalarSummary {
     fn from_values(values: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut reducer = ScalarReducer::default();
         for_each_py_f64(values, |val| reducer.observe(val))?;
-        let inner = reducer
-            .finish()
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let inner = reducer.finish().map_err(value_err)?;
         Ok(Self { inner })
     }
 
@@ -1600,15 +1595,11 @@ impl PyBernoulliSummary {
     #[pyo3(signature = (results, wilson_z=None))]
     fn from_results(results: &Bound<'_, PyAny>, wilson_z: Option<f64>) -> PyResult<Self> {
         let mut reducer = match wilson_z {
-            Some(z) => {
-                BernoulliReducer::new(z).map_err(|err| PyValueError::new_err(err.to_string()))?
-            }
+            Some(z) => BernoulliReducer::new(z).map_err(value_err)?,
             None => BernoulliReducer::default(),
         };
         for_each_py_bool(results, |ok| reducer.observe(ok))?;
-        let inner = reducer
-            .finish()
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let inner = reducer.finish().map_err(value_err)?;
         Ok(Self { inner })
     }
 
@@ -1653,9 +1644,7 @@ impl PyQuantileSummary {
         };
         let mut reducer = QuantileReducer::with_capacity(cap);
         for_each_py_f64(values, |val| reducer.observe(val))?;
-        let inner = reducer
-            .finish()
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let inner = reducer.finish().map_err(value_err)?;
         Ok(Self { inner })
     }
 
@@ -1691,16 +1680,17 @@ impl PyQuantileSummary {
         self.inner.p999()
     }
     fn quantile(&self, p: f64) -> PyResult<f64> {
-        let prob = Probability::new(p).map_err(|err| PyValueError::new_err(err.to_string()))?;
-        Ok(self.inner.quantile(prob))
+        Ok(self.inner.quantile(Probability::new(p).map_err(value_err)?))
     }
     fn upper_cvar(&self, alpha: f64) -> PyResult<f64> {
-        let prob = Probability::new(alpha).map_err(|err| PyValueError::new_err(err.to_string()))?;
-        Ok(self.inner.upper_cvar(prob))
+        Ok(self
+            .inner
+            .upper_cvar(Probability::new(alpha).map_err(value_err)?))
     }
     fn lower_cvar(&self, tail: f64) -> PyResult<f64> {
-        let prob = Probability::new(tail).map_err(|err| PyValueError::new_err(err.to_string()))?;
-        Ok(self.inner.lower_cvar(prob))
+        Ok(self
+            .inner
+            .lower_cvar(Probability::new(tail).map_err(value_err)?))
     }
 }
 
@@ -1762,32 +1752,24 @@ impl PyPairedScalarSummary {
         })?;
 
         if count == 0 {
-            return Err(PyValueError::new_err(PairedCompareError::Empty.to_string()));
+            return Err(value_err(PairedCompareError::Empty));
         }
         if u32::try_from(count).is_err() {
-            return Err(PyValueError::new_err(
-                PairedCompareError::TooManyRecords.to_string(),
-            ));
+            return Err(value_err(PairedCompareError::TooManyRecords));
         }
         if baseline_non_finite > 0 || challenger_non_finite > 0 {
-            return Err(PyValueError::new_err(
-                PairedCompareError::NonFinite {
-                    baseline_observations: baseline_non_finite,
-                    challenger_observations: challenger_non_finite,
-                }
-                .to_string(),
-            ));
+            return Err(value_err(PairedCompareError::NonFinite {
+                baseline_observations: baseline_non_finite,
+                challenger_observations: challenger_non_finite,
+            }));
         }
         if usable_pairs == 0 {
-            return Err(PyValueError::new_err(
-                PairedCompareError::NoUsablePairs.to_string(),
-            ));
+            return Err(value_err(PairedCompareError::NoUsablePairs));
         }
 
         let finish = |res: Result<(), ReduceError>, r: ScalarReducer| {
-            res.and_then(|()| r.finish()).map_err(|_| {
-                PyValueError::new_err(PairedCompareError::ArithmeticOverflow.to_string())
-            })
+            res.and_then(|()| r.finish())
+                .map_err(|_| value_err(PairedCompareError::ArithmeticOverflow))
         };
         let difference = finish(reduction, diff_reducer)?;
         let baseline_summary = finish(Ok(()), base_reducer)?;
@@ -2218,8 +2200,7 @@ impl PyMixedCrossEntropyOptimizer {
         let config = MixedCrossEntropyConfig::new(kinds.clone())
             .with_elite_fraction(elite_fraction)
             .with_learning_rate(learning_rate);
-        let inner = MixedCrossEntropyOptimizer::new(&config)
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let inner = MixedCrossEntropyOptimizer::new(&config).map_err(value_err)?;
         Ok(Self { inner, kinds })
     }
 
@@ -2277,10 +2258,7 @@ impl PyMixedCrossEntropyOptimizer {
             }
             out
         };
-        let update = self
-            .inner
-            .tell(&mut samples)
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let update = self.inner.tell(&mut samples).map_err(value_err)?;
         Ok(update.map(|u| (u.generation, u.best_score)))
     }
 
@@ -2330,8 +2308,7 @@ impl PyParetoArchive {
                 }
             }
         }
-        let inner =
-            ParetoArchive::new(parsed).map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let inner = ParetoArchive::new(parsed).map_err(value_err)?;
         Ok(Self { inner })
     }
 
@@ -2353,7 +2330,7 @@ impl PyParetoArchive {
         })?;
         self.inner
             .insert(CandidateId::new(candidate_id), payload, objs)
-            .map_err(|err| PyValueError::new_err(err.to_string()))
+            .map_err(value_err)
     }
 
     fn __len__(&self) -> usize {
@@ -2385,9 +2362,7 @@ impl PyParetoArchive {
     }
 
     fn hypervolume_2d(&self, ref_x: f64, ref_y: f64) -> PyResult<f64> {
-        self.inner
-            .hypervolume_2d([ref_x, ref_y])
-            .map_err(|err| PyValueError::new_err(err.to_string()))
+        self.inner.hypervolume_2d([ref_x, ref_y]).map_err(value_err)
     }
 }
 
@@ -2395,8 +2370,7 @@ impl PyParetoArchive {
 #[pyfunction(name = "sample_bounded")]
 #[allow(clippy::needless_pass_by_value)]
 fn py_sample_bounded(seed: u64, budget: usize, bounds: Vec<(f64, f64)>) -> PyResult<Vec<Vec<f64>>> {
-    sample_bounded(MasterSeed::from_u64(seed), budget, &bounds)
-        .map_err(|err| PyValueError::new_err(err.to_string()))
+    sample_bounded(MasterSeed::from_u64(seed), budget, &bounds).map_err(value_err)
 }
 
 /// Latin Hypercube space-filling sampling.
@@ -2407,15 +2381,14 @@ fn py_sample_latin_hypercube(
     samples: usize,
     bounds: Vec<(f64, f64)>,
 ) -> PyResult<Vec<Vec<f64>>> {
-    sample_latin_hypercube(MasterSeed::from_u64(seed), samples, &bounds)
-        .map_err(|err| PyValueError::new_err(err.to_string()))
+    sample_latin_hypercube(MasterSeed::from_u64(seed), samples, &bounds).map_err(value_err)
 }
 
 /// Unscrambled Joe & Kuo Sobol low-discrepancy sequence (up to 32 dimensions).
 #[pyfunction(name = "sample_sobol")]
 #[allow(clippy::needless_pass_by_value)]
 fn py_sample_sobol(samples: usize, bounds: Vec<(f64, f64)>) -> PyResult<Vec<Vec<f64>>> {
-    sample_sobol(samples, &bounds).map_err(|err| PyValueError::new_err(err.to_string()))
+    sample_sobol(samples, &bounds).map_err(value_err)
 }
 
 /// Seeded digitally shifted Sobol quasi-random sequence (up to 32 dimensions).
@@ -2426,8 +2399,7 @@ fn py_sample_sobol_scrambled(
     samples: usize,
     bounds: Vec<(f64, f64)>,
 ) -> PyResult<Vec<Vec<f64>>> {
-    sample_sobol_scrambled(MasterSeed::from_u64(seed), samples, &bounds)
-        .map_err(|err| PyValueError::new_err(err.to_string()))
+    sample_sobol_scrambled(MasterSeed::from_u64(seed), samples, &bounds).map_err(value_err)
 }
 
 /// Native Python module `simul`.
