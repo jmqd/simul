@@ -1089,43 +1089,24 @@ fn dispatch_paired_compare<O, E>(
     failure_policy: FailurePolicy<FiniteValue>,
     non_finite_policy: NonFinitePolicy,
 ) -> Result<PairedScalarSummary, PairedCompareError> {
+    macro_rules! compare {
+        ($base:expr, $chal:expr) => {
+            compare_paired_ordered(
+                baseline_candidate,
+                $base,
+                challenger_candidate,
+                $chal,
+                score,
+                failure_policy,
+                non_finite_policy,
+            )
+        };
+    }
     match (ordered_baseline, ordered_challenger) {
-        (OrderedRecords::Slice(base), OrderedRecords::Slice(chal)) => compare_paired_ordered(
-            baseline_candidate,
-            base,
-            challenger_candidate,
-            chal,
-            score,
-            failure_policy,
-            non_finite_policy,
-        ),
-        (OrderedRecords::Slice(base), OrderedRecords::Refs(chal)) => compare_paired_ordered(
-            baseline_candidate,
-            base,
-            challenger_candidate,
-            chal,
-            score,
-            failure_policy,
-            non_finite_policy,
-        ),
-        (OrderedRecords::Refs(base), OrderedRecords::Slice(chal)) => compare_paired_ordered(
-            baseline_candidate,
-            base,
-            challenger_candidate,
-            chal,
-            score,
-            failure_policy,
-            non_finite_policy,
-        ),
-        (OrderedRecords::Refs(base), OrderedRecords::Refs(chal)) => compare_paired_ordered(
-            baseline_candidate,
-            base,
-            challenger_candidate,
-            chal,
-            score,
-            failure_policy,
-            non_finite_policy,
-        ),
+        (OrderedRecords::Slice(base), OrderedRecords::Slice(chal)) => compare!(base, chal),
+        (OrderedRecords::Slice(base), OrderedRecords::Refs(chal)) => compare!(base, chal),
+        (OrderedRecords::Refs(base), OrderedRecords::Slice(chal)) => compare!(base, chal),
+        (OrderedRecords::Refs(base), OrderedRecords::Refs(chal)) => compare!(base, chal),
     }
 }
 
