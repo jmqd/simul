@@ -6,8 +6,18 @@ use simul::agent::{
     periodic_producer,
 };
 use simul::message::Message;
-use simul::{Halt, Simulation, SimulationMode};
+use simul::{Halt, Simulation, SimulationBuilder, SimulationMode};
 use std::sync::Arc;
+
+trait BuildOrPanic<M> {
+    fn build_or_panic(self) -> Simulation<M>;
+}
+
+impl<M> BuildOrPanic<M> for SimulationBuilder<M> {
+    fn build_or_panic(self) -> Simulation<M> {
+        self.build().unwrap_or_else(|error| panic!("{error}"))
+    }
+}
 
 fn proactive_agent_boxed<M>(name: &str, agent: Box<dyn Agent<M>>) -> AgentInitializer<M> {
     AgentInitializer {
@@ -66,8 +76,7 @@ fn messages_route_to_lower_own_and_higher_handles() {
                 )
             }))
             .message_history(true)
-            .build()
-            .unwrap_or_else(|error| panic!("{error}"));
+            .build_or_panic();
         simulation.run();
 
         for handle in 0..count {
@@ -128,8 +137,7 @@ fn send_to_delivers_by_identity_and_records_unknown_identities() {
                 AgentInitializer::proactive(format!("agent-{handle}"), IdentitySender { count })
             }))
             .message_history(true)
-            .build()
-            .unwrap_or_else(|error| panic!("{error}"));
+            .build_or_panic();
         simulation.run();
 
         let expected: Vec<Option<AgentId>> = (0..count)
@@ -162,8 +170,7 @@ fn send_to_delivers_by_identity_and_records_unknown_identities() {
 fn halt_interrupt_stops_simulation() {
     let mut simulation = Simulation::builder(Halt::Never)
         .agents(vec![AgentInitializer::proactive("halter", HaltImmediately)])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
 
     simulation.run();
 
@@ -189,8 +196,7 @@ fn unknown_destination_records_produced_message_without_delivery() {
             MissingTargetSender,
         )])
         .message_history(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
 
     simulation.run();
 
@@ -218,8 +224,7 @@ fn reading_unrecorded_history_panics_instead_of_looking_empty() {
             "sender",
             MissingTargetSender,
         )])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
     let _ = simulation.produced_for_agent("sender");
 }
@@ -242,8 +247,7 @@ fn messages_sent_by_one_callback_preserve_call_order() {
             periodic_consumer("receiver".to_string(), 1),
         ])
         .message_history(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
 
     simulation.run();
 
@@ -292,8 +296,7 @@ fn in_progress_message_stays_queued_until_completed() {
         AgentInitializer::reactive("consumer", SlowConsumer).initial_queue([Message::new(0, ())]),
     ])
     .message_history(true)
-    .build()
-    .unwrap_or_else(|error| panic!("{error}"));
+    .build_or_panic();
 
     simulation.run();
 
@@ -331,8 +334,7 @@ fn draws(seed: u64, name: &str, before: usize, after: usize) -> Vec<u64> {
     let mut simulation = Simulation::builder(Halt::AtTime(4))
         .agents(agents)
         .seed(simul::experiment::MasterSeed::from_u64(seed))
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
     let draws = drawer.0.lock().unwrap_or_else(|error| panic!("{error}"));
     draws.clone()
@@ -380,8 +382,7 @@ fn halt_variants_stop_at_the_documented_tick() {
                 periodic_consumer("consumer", 1),
             ])
             .starting_time(starting_time)
-            .build()
-            .unwrap_or_else(|error| panic!("{error}"));
+            .build_or_panic();
         simulation.run();
         simulation.time()
     };
@@ -409,8 +410,7 @@ fn geometric_producer_arrival_gaps_have_the_configured_mean_and_spread() {
         ])
         .seed(simul::experiment::MasterSeed::from_u64(3))
         .message_history(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
     let Some(produced) = simulation.produced_for_agent("producer") else {
         panic!("producer must exist");
@@ -443,8 +443,7 @@ fn geometric_agents_with_a_one_tick_mean_act_every_tick() {
             simul::agent::geometric_producer("producer", 1.0, "consumer"),
             simul::agent::geometric_consumer("consumer", 1.0),
         ])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
     assert_eq!(
         Some(10),
@@ -490,8 +489,7 @@ fn proactive_agents_handle_one_message_then_tick() {
             periodic_producer("producer", 1, "door"),
             AgentInitializer::proactive("door", log.clone()),
         ])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
 
     let events = log
@@ -523,8 +521,7 @@ fn initial_queue_messages_are_addressed_to_their_owner() {
     let mut simulation = Simulation::builder(Halt::AtTime(1))
         .agents(vec![periodic_consumer("other", 1), owner])
         .message_history(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
 
     let consumed = simulation.consumed_for_agent("owner");
@@ -542,8 +539,7 @@ fn queue_depth_metrics_record_each_tick_depth() {
             periodic_consumer("consumer", 3),
         ])
         .queue_depth_metrics(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
 
     simulation.run();
 
@@ -569,8 +565,7 @@ fn mutable_agent_access_preserves_identity_and_routing() {
         let mut simulation = Simulation::builder(Halt::AtTime(2))
             .agents(agents)
             .message_history(true)
-            .build()
-            .unwrap_or_else(|error| panic!("{error}"));
+            .build_or_panic();
         let Some(sender) = simulation.find_by_name_mut("sender") else {
             panic!("sender must exist");
         };
@@ -616,8 +611,7 @@ fn time_overflow_fails_before_callbacks() {
             BoundaryCallback(called.clone()),
         )])
         .starting_time(u64::MAX)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| simulation.run()));
     assert!(result.is_err());
     assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
@@ -632,8 +626,7 @@ fn halt_reason_reports_the_interrupt_that_ended_the_latest_run() {
             "worker",
             BoundaryCallback(called),
         )])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     assert_eq!(None, simulation.halt_reason());
     simulation.run();
     assert_eq!(1, simulation.time());
@@ -641,8 +634,7 @@ fn halt_reason_reports_the_interrupt_that_ended_the_latest_run() {
 
     let mut timed = Simulation::<()>::builder(Halt::AtTime(2))
         .agents(vec![periodic_consumer("idle", 1)])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     timed.run();
     assert_eq!(None, timed.halt_reason());
 }
@@ -652,8 +644,7 @@ fn sleep_overflow_does_not_wrap_or_change_mode() {
     let mut simulation = Simulation::<()>::builder(Halt::AtTime(2))
         .agents(vec![periodic_producer("sender", u64::MAX, "missing")])
         .starting_time(1)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| simulation.run()));
     assert!(result.is_err());
     assert_eq!(simulation.time(), 1);
@@ -670,8 +661,7 @@ fn final_representable_tick_and_wake_time_are_allowed() {
     let mut simulation = Simulation::<()>::builder(Halt::AtTime(u64::MAX))
         .agents(vec![periodic_producer("sender", 1, "missing")])
         .starting_time(u64::MAX - 1)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
     assert_eq!(simulation.time(), u64::MAX);
     assert_eq!(
@@ -698,8 +688,7 @@ fn reused_producers_resolve_targets_in_each_simulation() {
             periodic_producer("producer", 1, "consumer"),
             periodic_consumer("consumer", 1),
         ])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     first.run();
     let Some(producer) = first.find_by_name("producer") else {
         panic!("producer must exist");
@@ -713,8 +702,7 @@ fn reused_producers_resolve_targets_in_each_simulation() {
             proactive_agent_boxed("producer", producer.agent.clone()),
         ])
         .message_history(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     second.run();
 
     let Some(sent) = second.produced_for_agent("producer") else {
@@ -745,8 +733,7 @@ fn average_wait_preserves_short_durations_at_large_timestamps() {
             periodic_consumer("receiver", 1),
         ])
         .starting_time(starting_time)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
         simulation.run();
 
         assert_eq!(
@@ -821,8 +808,7 @@ fn scheduling_scenario(metrics: bool) -> (Simulation<Stamp>, CallbackTrace) {
         .queue_depth_metrics(metrics)
         .asleep_cycles_metric(metrics)
         .message_history(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     (simulation, trace)
 }
 
@@ -897,8 +883,7 @@ fn repeated_sends_preserve_payloads_and_timestamps() {
             periodic_consumer("receiver", 1),
         ])
         .message_history(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
 
     let Some(produced) = simulation.produced_for_agent("sender") else {
@@ -950,8 +935,7 @@ fn quiet_ticks_check_halt_before_waking_and_rebuild_state_on_resume() {
     }))
     .agents(agents)
     .message_history(true)
-    .build()
-    .unwrap_or_else(|error| panic!("{error}"));
+    .build_or_panic();
     simulation.run();
     assert_eq!(5, simulation.time());
     assert!(
@@ -991,8 +975,7 @@ fn all_sleeping_agents_still_check_halt_between_wakeups() {
         .collect();
     let mut simulation = Simulation::builder(Halt::AtTime(3))
         .agents(agents)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
     assert_eq!(3, simulation.time());
     assert!(
@@ -1023,8 +1006,7 @@ fn callback_panic_fails_the_simulation_without_waking_later_agents() {
     agents[0] = AgentInitializer::proactive("agent-0", PanicTick);
     let mut simulation = Simulation::builder(Halt::Never)
         .agents(agents)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| simulation.run()));
     assert!(result.is_err());
     assert_eq!(SimulationMode::Failed, simulation.mode());
@@ -1057,8 +1039,7 @@ fn finished_agents_read_back_as_their_own_type() {
             periodic_consumer("idle", 1),
             AgentInitializer::proactive("counter", TickCounter::default()),
         ])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
 
     let counter = simulation.find_by_name("counter");
@@ -1083,8 +1064,7 @@ fn run_until_pauses_at_its_tick_unless_the_run_ends_first() {
             "counter",
             TickCounter::default(),
         )])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     let ticks = |simulation: &Simulation| {
         simulation
             .find_by_name("counter")
@@ -1106,8 +1086,7 @@ fn run_until_pauses_at_its_tick_unless_the_run_ends_first() {
 
     let mut interrupted = Simulation::builder(Halt::Never)
         .agents(vec![AgentInitializer::proactive("halter", HaltImmediately)])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     interrupted.run_until(5);
     assert_eq!(1, interrupted.time());
     assert_eq!(SimulationMode::Completed, interrupted.mode());
@@ -1118,8 +1097,7 @@ fn run_until_pauses_at_its_tick_unless_the_run_ends_first() {
         .agents(vec![
             periodic_consumer("sleeper", 1).asleep_until(1_000_000),
         ])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     sleeping.run_until(999_000);
     assert_eq!(999_000, sleeping.time());
     assert_eq!(SimulationMode::Paused, sleeping.mode());
@@ -1164,8 +1142,7 @@ fn forked_branches_match_runs_that_took_their_branch_from_the_start() {
                 ),
             ])
             .seed(simul::experiment::MasterSeed::from_u64(11))
-            .build()
-            .unwrap_or_else(|error| panic!("{error}"))
+            .build_or_panic()
     };
     let mut trunk = model(3.6);
     trunk.run_until(DECIDE);
@@ -1227,8 +1204,7 @@ fn delayed_run(halt_at: u64) -> Simulation<u8> {
             AgentInitializer::proactive("sender", ScriptedSender(script)),
             AgentInitializer::reactive("inbox", Inbox::default()),
         ])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
     simulation
 }
@@ -1283,8 +1259,7 @@ impl Agent for ZeroDelay {
 fn delayed_messages_need_a_positive_delay() {
     let mut simulation = Simulation::builder(Halt::AtTime(1))
         .agents(vec![AgentInitializer::proactive("sender", ZeroDelay)])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
 }
 
@@ -1310,8 +1285,7 @@ fn skipping_quiet_ticks_stops_at_the_next_arrival() {
         agents.extend((0..idle).map(|i| periodic_consumer(format!("idle-{i}"), 1)));
         let mut simulation = Simulation::builder(Halt::AtTime(100))
             .agents(agents)
-            .build()
-            .unwrap_or_else(|error| panic!("{error}"));
+            .build_or_panic();
         simulation.run();
         assert_eq!(vec![(50, 9, 49)], inbox(&simulation), "{idle} idle agents");
     }
@@ -1327,8 +1301,7 @@ fn delayed_message_arriving_at_max_tick_is_delivered() {
             AgentInitializer::reactive("inbox", Inbox::default()),
         ])
         .starting_time(start)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
     assert_eq!(0, simulation.in_flight().count());
     let queued: Vec<(u8, u64)> = simulation
@@ -1370,8 +1343,7 @@ fn trial_draws(common_random_group: u64) -> Vec<Option<Vec<u64>>> {
                 Sampler::default(),
             )])
             .trial(context)
-            .build()
-            .unwrap_or_else(|error| panic!("{error}"));
+            .build_or_panic();
         simulation.run();
         let sampler = simulation.find_by_name("sampler");
         Ok::<_, std::convert::Infallible>(
@@ -1439,8 +1411,7 @@ fn sleeping_agents_wake_into_the_mode_they_slept_from() {
     // so wakes back into, proactive.
     let mut simulation = Simulation::<()>::builder(Halt::AtTime(10))
         .agents(vec![periodic_consumer("consumer", 2)])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     let consumer_id = simulation
         .agent_id("consumer")
         .unwrap_or_else(|| panic!("missing agent"));
@@ -1483,8 +1454,7 @@ fn delayed_messages_to_unknown_identities_count_as_sent_but_never_fly() {
     let mut simulation = Simulation::builder(Halt::AtTime(10))
         .agents(vec![AgentInitializer::proactive("sender", SendToNobody)])
         .message_history(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run_until(1);
     assert_eq!(0, simulation.in_flight().len());
     simulation.run();
@@ -1507,8 +1477,7 @@ fn find_agent_and_all_agents_inspect_agents_by_reference() {
             periodic_producer("producer", 1, "consumer"),
             periodic_consumer("consumer", 1),
         ])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     simulation.run();
 
     assert_eq!(
@@ -1569,8 +1538,7 @@ fn cancellable_timers_prevent_delivery_including_next_tick_and_same_tick() {
             AgentInitializer::reactive("worker", TimeoutAgent::default())
                 .initial_queue([Message::new(0, "start")]),
         )
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     sim.run_until(9);
     assert_eq!(1, sim.in_flight().len());
     let pending = sim
@@ -1625,8 +1593,7 @@ fn cancellable_timers_prevent_delivery_including_next_tick_and_same_tick() {
             AgentInitializer::reactive("worker", TimeoutAgent::default())
                 .initial_queue([Message::new(0, "start_and_cancel_same_tick")]),
         )
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     same_tick.run();
     assert_eq!(0, same_tick.in_flight().len());
     let same_received = &same_tick
@@ -1654,7 +1621,7 @@ fn cancelled_timer_does_not_defeat_quiet_tick_skipping_or_sparse_scheduling() {
             TimeoutAgent::default(),
         ));
     }
-    let mut sim = builder.build().unwrap_or_else(|error| panic!("{error}"));
+    let mut sim = builder.build_or_panic();
     sim.run();
     assert_eq!(10_000_000, sim.time());
     let received = &sim
@@ -1672,8 +1639,7 @@ fn unknown_destination_policy_counts_halts_or_panics() {
     // Default Drop counts unknown sends without halting.
     let mut dropped = Simulation::<()>::builder(Halt::AtTime(5))
         .agent(periodic_producer("sender", 1, "missing"))
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     assert_eq!(
         UnknownDestinationPolicy::Drop,
         dropped.unknown_destination_policy()
@@ -1687,8 +1653,7 @@ fn unknown_destination_policy_counts_halts_or_panics() {
     let mut halted = Simulation::<()>::builder(Halt::AtTime(5))
         .agent(periodic_producer("sender", 1, "missing"))
         .unknown_destination_policy(UnknownDestinationPolicy::Halt)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     halted.run();
     assert_eq!(SimulationMode::Completed, halted.mode());
     assert_eq!(1, halted.time());
@@ -1702,8 +1667,7 @@ fn unknown_destination_policy_counts_halts_or_panics() {
     let mut delayed_halted = Simulation::builder(Halt::AtTime(10))
         .agent(AgentInitializer::proactive("delayed_sender", SendToNobody))
         .unknown_destination_policy(UnknownDestinationPolicy::Halt)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     delayed_halted.run();
     assert_eq!(SimulationMode::Completed, delayed_halted.mode());
     assert_eq!(1, delayed_halted.time());
@@ -1717,8 +1681,7 @@ fn unknown_destination_policy_counts_halts_or_panics() {
     let mut panicked = Simulation::<()>::builder(Halt::AtTime(5))
         .agent(periodic_producer("sender", 1, "missing"))
         .unknown_destination_policy(UnknownDestinationPolicy::Panic)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| panicked.run()));
     assert!(outcome.is_err());
     assert_eq!(SimulationMode::Failed, panicked.mode());
@@ -1761,8 +1724,7 @@ fn multi_message_drain_handles_bursts_limits_sleep_in_progress_and_sparse_mode()
                 .initial_queue(initial.clone()),
         )
         .queue_depth_metrics(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     all_sim.run();
     let all_worker = all_sim
         .find_by_name("worker")
@@ -1787,8 +1749,7 @@ fn multi_message_drain_handles_bursts_limits_sleep_in_progress_and_sparse_mode()
                 ))
                 .initial_queue(initial),
         )
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     bounded.run();
     let bounded_times: Vec<(simul::DiscreteTime, u32)> = bounded
         .find_by_name("worker")
@@ -1818,8 +1779,7 @@ fn multi_message_drain_stops_on_sleep_or_in_progress_and_matches_sparse_mode() {
             .drain_all_messages()
             .initial_queue(initial),
         )
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     controlled.run();
     let controlled_times: Vec<(simul::DiscreteTime, u32)> = controlled
         .find_by_name("worker")
@@ -1856,9 +1816,7 @@ fn multi_message_drain_stops_on_sleep_or_in_progress_and_matches_sparse_mode() {
             BatchWorker::default(),
         ));
     }
-    let mut sparse = sparse_builder
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+    let mut sparse = sparse_builder.build_or_panic();
     sparse.run();
     let sparse_times: Vec<(simul::DiscreteTime, u32)> = sparse
         .find_by_name("worker")
@@ -1880,8 +1838,7 @@ fn structured_trace_records_events_exports_jsonl_and_perfetto_without_perturbing
             periodic_producer("producer", 2, "consumer"),
             periodic_consumer("consumer", 3),
         ])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     plain.run();
 
     let mut traced = Simulation::<()>::builder(Halt::AtTime(10))
@@ -1890,8 +1847,7 @@ fn structured_trace_records_events_exports_jsonl_and_perfetto_without_perturbing
             periodic_consumer("consumer", 3),
         ])
         .trace_with_payloads(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     traced.run();
 
     // Tracing never alters simulation counts or final tick.
@@ -1954,8 +1910,7 @@ fn structured_trace_records_events_exports_jsonl_and_perfetto_without_perturbing
             periodic_producer("producer", 2, "consumer"),
             periodic_consumer("consumer", 3),
         ])
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     windowed.run_until(6);
     assert!(windowed.trace().is_none());
     windowed.enable_trace();
@@ -2003,8 +1958,7 @@ fn yield_control_and_counterfactual_branch_replications_support_external_plannin
                 decision_ticks: vec![5],
             },
         ))
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
 
     // Runs until tick 5 finishes (so sim.time() == 6) and yields control.
     let outcome = sim.run_until_yield(None);
@@ -2108,8 +2062,7 @@ fn halt_interrupt_takes_precedence_over_yield_control_in_same_tick() {
 
     let mut sim = Simulation::<()>::builder(Halt::AtTime(10))
         .agent(AgentInitializer::proactive("both", YieldAndHalt))
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .build_or_panic();
     assert_eq!(
         RunOutcome::Interrupted("fatal".into()),
         sim.run_until_yield(None)
