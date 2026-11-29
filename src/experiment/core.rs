@@ -1461,6 +1461,12 @@ impl ParallelConfig {
     pub const fn batch_limit(self) -> NonZeroUsize {
         self.batch_limit
     }
+
+    /// Returns `workers` capped by available parallelism (one if unknown).
+    fn capacity(self) -> usize {
+        let available = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+        self.workers.get().min(available.get())
+    }
 }
 
 /// A caller-owned dedicated Rayon pool for repeated bounded batches.
@@ -1488,9 +1494,8 @@ impl ParallelExecutor {
     ///
     /// Returns an error if Rayon cannot construct the dedicated worker pool.
     pub fn new(config: ParallelConfig) -> Result<Self, rayon::ThreadPoolBuildError> {
-        let available = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(config.workers.get().min(available.get()))
+            .num_threads(config.capacity())
             .build()?;
         Ok(Self { pool, config })
     }
@@ -1704,21 +1709,15 @@ where
     if ordered.is_empty() {
         return Ok(records);
     }
+    let allocation = |source| ParallelRunError::Batch(RunError::Allocation(source));
     records
         .try_reserve_exact(ordered.len())
-        .map_err(|source| ParallelRunError::Batch(RunError::Allocation(source)))?;
+        .map_err(allocation)?;
 
-    let capacity = pool.map_or_else(
-        || {
-            let available = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-            config.workers.get().min(available.get())
-        },
-        rayon::ThreadPool::current_num_threads,
-    );
+    let capacity = pool.map_or_else(|| config.capacity(), rayon::ThreadPool::current_num_threads);
     let workers = capacity.min(ordered.len());
     let chunk_size = ordered.len().div_ceil(workers * CHUNKS_PER_WORKER);
     let chunk_count = ordered.len().div_ceil(chunk_size);
-    let allocation = |source| ParallelRunError::Batch(RunError::Allocation(source));
     let mut workspaces = Vec::new();
     workspaces.try_reserve_exact(workers).map_err(allocation)?;
     let mut chunks = Vec::new();
