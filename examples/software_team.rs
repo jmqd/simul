@@ -140,6 +140,14 @@ fn resolve_developers(ctx: &Ctx<'_>) -> Option<[AgentId; 3]> {
     ])
 }
 
+/// Resolves the developer identities once and caches them in `devs`.
+fn cached_developers(devs: &mut Option<[AgentId; 3]>, ctx: &Ctx<'_>) -> Option<[AgentId; 3]> {
+    if devs.is_none() {
+        *devs = resolve_developers(ctx);
+    }
+    *devs
+}
+
 fn has_tick_queued(ctx: &Ctx<'_>) -> bool {
     ctx.state()
         .queue
@@ -155,14 +163,6 @@ fn ensure_self_tick(ctx: &mut Ctx<'_>) {
 
 const fn initial_tick() -> Message<Payload> {
     Message::new(0, Payload::Tick)
-}
-
-const fn discrete_multiple(value: DiscreteTime, divisor: DiscreteTime) -> bool {
-    divisor != 0 && value % divisor == 0
-}
-
-const fn short_multiple(value: u16, divisor: u16) -> bool {
-    divisor != 0 && value % divisor == 0
 }
 
 fn assignee_for_ticket(ticket_id: u16) -> u8 {
@@ -215,7 +215,7 @@ struct DevPeers {
     merge: AgentId,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Developer {
     id: u8,
     params: SoftwareTeamParameters,
@@ -244,24 +244,7 @@ impl Developer {
         Self {
             id,
             params,
-            peers: None,
-            backlog: VecDeque::new(),
-            review_queue: VecDeque::new(),
-            active_coding: None,
-            active_review: None,
-            blocked_until: 0,
-            blocked_kind: None,
-            context_switch_remaining: 0,
-            last_work_kind: None,
-            review_requests: 0,
-            ci_requests: 0,
-            decision_requests: 0,
-            coding_ticks: 0,
-            review_ticks: 0,
-            meeting_ticks: 0,
-            slack_ticks: 0,
-            context_switch_ticks: 0,
-            decision_wait_ticks: 0,
+            ..Self::default()
         }
     }
 
@@ -547,18 +530,12 @@ impl ProductManager {
 
 impl Agent<Payload> for ProductManager {
     fn on_tick(&mut self, ctx: &mut Ctx<'_>) {
-        if ctx.time() >= self.total_ticks || self.params.release_interval == 0 {
+        if ctx.time() >= self.total_ticks
+            || ctx.time().checked_rem(self.params.release_interval) != Some(0)
+        {
             return;
         }
-
-        if !discrete_multiple(ctx.time(), self.params.release_interval) {
-            return;
-        }
-
-        if self.devs.is_none() {
-            self.devs = resolve_developers(ctx);
-        }
-        let Some(devs) = self.devs else {
+        let Some(devs) = cached_developers(&mut self.devs, ctx) else {
             return;
         };
 
@@ -566,7 +543,7 @@ impl Agent<Payload> for ProductManager {
         self.next_ticket_id = self.next_ticket_id.saturating_add(1);
         let assignee = assignee_for_ticket(ticket_id);
         let coding_ticks = self.params.base_coding_ticks.saturating_add(ticket_id % 5);
-        let needs_decision = short_multiple(ticket_id, self.params.decision_request_every);
+        let needs_decision = ticket_id.checked_rem(self.params.decision_request_every) == Some(0);
 
         ctx.send_to(
             devs[usize::from(assignee)],
@@ -580,104 +557,58 @@ impl Agent<Payload> for ProductManager {
     }
 }
 
+/// Blocks every developer for `ticks` once per day at `tick_in_day`.
 #[derive(Clone, Debug)]
-struct MeetingScheduler {
+struct BlockScheduler {
+    kind: BlockKind,
     ticks_per_day: DiscreteTime,
     total_ticks: DiscreteTime,
-    meeting_ticks: u16,
+    ticks: u16,
+    tick_in_day: DiscreteTime,
     devs: Option<[AgentId; 3]>,
 }
 
-impl MeetingScheduler {
-    fn new(params: SoftwareTeamParameters) -> Self {
+impl BlockScheduler {
+    fn new(params: SoftwareTeamParameters, kind: BlockKind) -> Self {
+        // Meetings open the day; Slack interrupts right after them.
+        let (ticks, tick_in_day) = match kind {
+            BlockKind::Meeting => (params.meeting_ticks_per_day(), 0),
+            BlockKind::Slack => (
+                params.communication_ticks_per_day(),
+                params
+                    .meeting_ticks_per_day()
+                    .min(params.ticks_per_day.saturating_sub(1)),
+            ),
+        };
         Self {
+            kind,
             ticks_per_day: params.ticks_per_day,
             total_ticks: params.total_ticks(),
-            meeting_ticks: u16::try_from(params.meeting_ticks_per_day()).unwrap_or(u16::MAX),
+            ticks: u16::try_from(ticks).unwrap_or(u16::MAX),
+            tick_in_day,
             devs: None,
         }
     }
 }
 
-impl Agent<Payload> for MeetingScheduler {
+impl Agent<Payload> for BlockScheduler {
     fn on_tick(&mut self, ctx: &mut Ctx<'_>) {
-        if self.meeting_ticks == 0
+        if self.ticks == 0
             || ctx.time() >= self.total_ticks
-            || !discrete_multiple(ctx.time(), self.ticks_per_day)
+            || ctx.time().checked_rem(self.ticks_per_day) != Some(self.tick_in_day)
         {
             return;
         }
-
-        if self.devs.is_none() {
-            self.devs = resolve_developers(ctx);
-        }
-        let Some(devs) = self.devs else {
+        let Some(devs) = cached_developers(&mut self.devs, ctx) else {
             return;
         };
-
+        let ticks = self.ticks;
+        let payload = match self.kind {
+            BlockKind::Meeting => Payload::Meeting { ticks },
+            BlockKind::Slack => Payload::Slack { ticks },
+        };
         for dev in devs {
-            ctx.send_to(
-                dev,
-                Payload::Meeting {
-                    ticks: self.meeting_ticks,
-                },
-            );
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct CommunicationScheduler {
-    ticks_per_day: DiscreteTime,
-    total_ticks: DiscreteTime,
-    communication_ticks: u16,
-    target_tick_in_day: DiscreteTime,
-    devs: Option<[AgentId; 3]>,
-}
-
-impl CommunicationScheduler {
-    fn new(params: SoftwareTeamParameters) -> Self {
-        let target_tick_in_day = if params.ticks_per_day > 0 {
-            params.meeting_ticks_per_day().min(params.ticks_per_day - 1)
-        } else {
-            0
-        };
-        Self {
-            ticks_per_day: params.ticks_per_day,
-            total_ticks: params.total_ticks(),
-            communication_ticks: u16::try_from(params.communication_ticks_per_day())
-                .unwrap_or(u16::MAX),
-            target_tick_in_day,
-            devs: None,
-        }
-    }
-}
-
-impl Agent<Payload> for CommunicationScheduler {
-    fn on_tick(&mut self, ctx: &mut Ctx<'_>) {
-        if self.communication_ticks == 0 || ctx.time() >= self.total_ticks {
-            return;
-        }
-
-        let tick_in_day = ctx.time() % self.ticks_per_day;
-        if tick_in_day != self.target_tick_in_day {
-            return;
-        }
-
-        if self.devs.is_none() {
-            self.devs = resolve_developers(ctx);
-        }
-        let Some(devs) = self.devs else {
-            return;
-        };
-
-        for dev in devs {
-            ctx.send_to(
-                dev,
-                Payload::Slack {
-                    ticks: self.communication_ticks,
-                },
-            );
+            ctx.send_to(dev, payload);
         }
     }
 }
@@ -706,10 +637,7 @@ impl DecisionMaker {
     }
 
     fn on_tick(&mut self, ctx: &mut Ctx<'_>) {
-        if self.devs.is_none() {
-            self.devs = resolve_developers(ctx);
-        }
-        let Some(devs) = self.devs else {
+        let Some(devs) = cached_developers(&mut self.devs, ctx) else {
             ensure_self_tick(ctx);
             return;
         };
@@ -765,7 +693,7 @@ struct CiJob {
     started_at: DiscreteTime,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct ContinuousIntegration {
     params: SoftwareTeamParameters,
     devs: Option<[AgentId; 3]>,
@@ -779,11 +707,7 @@ impl ContinuousIntegration {
     fn new(params: SoftwareTeamParameters) -> Self {
         Self {
             params,
-            devs: None,
-            queue: VecDeque::new(),
-            active: None,
-            failed_once: FxHashSet::default(),
-            ci_failures: 0,
+            ..Self::default()
         }
     }
 
@@ -806,10 +730,7 @@ impl ContinuousIntegration {
             return;
         }
 
-        if self.devs.is_none() {
-            self.devs = resolve_developers(ctx);
-        }
-        let Some(devs) = self.devs else {
+        let Some(devs) = cached_developers(&mut self.devs, ctx) else {
             ensure_self_tick(ctx);
             return;
         };
@@ -838,8 +759,7 @@ impl ContinuousIntegration {
     }
 
     fn should_fail(&self, ticket_id: u16) -> bool {
-        self.params.ci_failure_every != 0
-            && short_multiple(ticket_id, self.params.ci_failure_every)
+        ticket_id.checked_rem(self.params.ci_failure_every) == Some(0)
             && !self.failed_once.contains(&ticket_id)
     }
 }
@@ -909,36 +829,28 @@ struct SoftwareTeamReport {
     decision_wait_ticks: usize,
 }
 
+/// Returns the agent named `name` when it has type `T`.
+fn find_agent<'a, T: Agent<Payload> + 'static>(
+    simulation: &'a Simulation<Payload>,
+    name: &str,
+) -> Option<&'a T> {
+    simulation
+        .find_by_name(name)
+        .and_then(|agent| agent.downcast_ref::<T>())
+}
+
 impl SoftwareTeamReport {
     fn from_simulation(simulation: &Simulation<Payload>) -> Self {
         let mut report = Self {
             elapsed_ticks: simulation.time(),
+            released: find_agent::<ProductManager>(simulation, PRODUCT).map_or(0, |pm| pm.released),
+            merged: find_agent::<MergeBot>(simulation, MERGE).map_or(0, |merge| merge.merged),
+            ci_failures: find_agent::<ContinuousIntegration>(simulation, CI)
+                .map_or(0, |ci| ci.ci_failures),
             ..Default::default()
         };
-
-        if let Some(pm) = simulation
-            .find_by_name(PRODUCT)
-            .and_then(|agent| agent.downcast_ref::<ProductManager>())
-        {
-            report.released = pm.released;
-        }
-        if let Some(ci) = simulation
-            .find_by_name(CI)
-            .and_then(|agent| agent.downcast_ref::<ContinuousIntegration>())
-        {
-            report.ci_failures = ci.ci_failures;
-        }
-        if let Some(merge) = simulation
-            .find_by_name(MERGE)
-            .and_then(|agent| agent.downcast_ref::<MergeBot>())
-        {
-            report.merged = merge.merged;
-        }
         for id in 0..DEVELOPER_COUNT {
-            if let Some(dev) = simulation
-                .find_by_name(developer_name(id))
-                .and_then(|agent| agent.downcast_ref::<Developer>())
-            {
+            if let Some(dev) = find_agent::<Developer>(simulation, developer_name(id)) {
                 report.review_requests += dev.review_requests;
                 report.ci_requests += dev.ci_requests;
                 report.decision_requests += dev.decision_requests;
@@ -959,8 +871,8 @@ fn build_simulation(params: SoftwareTeamParameters) -> Simulation<Payload> {
     Simulation::builder(Halt::Never)
         .agents([
             AgentInitializer::proactive(PRODUCT, ProductManager::new(params)),
-            AgentInitializer::proactive(MEETINGS, MeetingScheduler::new(params)),
-            AgentInitializer::proactive(SLACK, CommunicationScheduler::new(params)),
+            AgentInitializer::proactive(MEETINGS, BlockScheduler::new(params, BlockKind::Meeting)),
+            AgentInitializer::proactive(SLACK, BlockScheduler::new(params, BlockKind::Slack)),
             AgentInitializer::reactive(developer_name(0), Developer::new(0, params))
                 .initial_queue([initial_tick()]),
             AgentInitializer::reactive(developer_name(1), Developer::new(1, params))
