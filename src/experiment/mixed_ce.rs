@@ -97,13 +97,13 @@ impl MixedDimension {
     }
 
     /// Creates a categorical dimension with `categories` choices and a small
-    /// default probability floor (`0.01 / categories`, capped at `0.5 / categories`).
+    /// default probability floor (`0.01 / categories`).
     #[must_use]
     pub fn categorical(categories: usize) -> Self {
         let floor = if categories == 0 {
             0.0
         } else {
-            (0.01 / categories as f64).min(0.5 / categories as f64)
+            0.01 / categories as f64
         };
         Self::Categorical {
             categories,
