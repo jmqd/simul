@@ -253,7 +253,7 @@ impl TrialPrefixCache {
 }
 
 thread_local! {
-    /// Per-thread block-0 chaining value cache for [`SeedDeriver::trial_seed`].
+    /// Per-thread block-0 chaining value cache for [`TrialContext::trial_seed`].
     static TRIAL_PREFIX_CACHE: TrialPrefixCache = const { TrialPrefixCache::new() };
 }
 
@@ -872,50 +872,6 @@ impl SeedDeriver {
         )
     }
 
-    /// Derives a candidate-specific or common-random trial stream.
-    #[inline]
-    fn trial_seed(
-        self,
-        key: TrialId,
-        common_random_group: u64,
-        stream: TrialStream,
-        tag: &str,
-        common: bool,
-    ) -> DerivedSeed {
-        let slot = stream.cache_slot(common);
-        let prefix = TRIAL_PREFIXES[slot];
-        let scope_id = if common {
-            common_random_group
-        } else {
-            key.candidate().value()
-        };
-        let mut header = [0_u8; 20];
-        header[..8].copy_from_slice(&scope_id.to_le_bytes());
-        header[8..12].copy_from_slice(&key.replication().value().to_le_bytes());
-        header[12..20].copy_from_slice(&u64::try_from(tag.len()).unwrap_or(u64::MAX).to_le_bytes());
-
-        let prefix_tail = &prefix[BLAKE3_BLOCK_LEN..];
-        let tail_head_len = prefix_tail.len() + header.len();
-        if let Some(rem_len) = tail_head_len.checked_add(tag.len()) {
-            if rem_len <= BLAKE3_BLOCK_LEN {
-                let mut block = [0_u8; BLAKE3_BLOCK_LEN];
-                block[..prefix_tail.len()].copy_from_slice(prefix_tail);
-                block[prefix_tail.len()..tail_head_len].copy_from_slice(&header);
-                block[tail_head_len..rem_len].copy_from_slice(tag.as_bytes());
-                let mut cv = cached_trial_block0_cv(&self.master.0, slot);
-                let block_len = u32::try_from(rem_len).unwrap_or(BLAKE3_BLOCK_LEN_U32);
-                blake3_compress_chunk0_outlined(
-                    &mut cv,
-                    &le_words(&block),
-                    block_len,
-                    BLAKE3_KEYED_END_FLAGS,
-                );
-                return DerivedSeed(le_bytes_from_words_32(&cv));
-            }
-        }
-        self.derive_with_tail(prefix, &header, tag.as_bytes())
-    }
-
     /// Hashes `prefix || header || tail` from an uninitialized stack buffer
     /// when it fits, falling back to the heap for unusually long names or tags.
     fn derive_with_tail(self, prefix: &[u8], header: &[u8], tail: &[u8]) -> DerivedSeed {
@@ -1054,13 +1010,7 @@ impl TrialContext {
     #[must_use]
     #[inline]
     pub fn independent_seed(self, stream: TrialStream, tag: &str) -> DerivedSeed {
-        SeedDeriver::new(self.replay.master_seed).trial_seed(
-            self.replay.trial,
-            self.replay.common_random_group,
-            stream,
-            tag,
-            false,
-        )
+        self.trial_seed(stream, tag, false)
     }
 
     /// Derives a common-random stream seed without consuming it.
@@ -1070,13 +1020,51 @@ impl TrialContext {
     #[must_use]
     #[inline]
     pub fn common_seed(self, stream: TrialStream, tag: &str) -> DerivedSeed {
-        SeedDeriver::new(self.replay.master_seed).trial_seed(
-            self.replay.trial,
-            self.replay.common_random_group,
-            stream,
-            tag,
-            true,
-        )
+        self.trial_seed(stream, tag, true)
+    }
+
+    /// Derives this trial's common-random or candidate-independent seed.
+    #[inline]
+    fn trial_seed(self, stream: TrialStream, tag: &str, common: bool) -> DerivedSeed {
+        let ReplayKey {
+            master_seed,
+            trial,
+            common_random_group,
+            ..
+        } = self.replay;
+        let slot = stream.cache_slot(common);
+        let prefix = TRIAL_PREFIXES[slot];
+        let scope_id = if common {
+            common_random_group
+        } else {
+            trial.candidate().value()
+        };
+        let mut header = [0_u8; 20];
+        header[..8].copy_from_slice(&scope_id.to_le_bytes());
+        header[8..12].copy_from_slice(&trial.replication().value().to_le_bytes());
+        header[12..20].copy_from_slice(&u64::try_from(tag.len()).unwrap_or(u64::MAX).to_le_bytes());
+
+        let prefix_tail = &prefix[BLAKE3_BLOCK_LEN..];
+        let tail_head_len = prefix_tail.len() + header.len();
+        if let Some(rem_len) = tail_head_len
+            .checked_add(tag.len())
+            .filter(|&len| len <= BLAKE3_BLOCK_LEN)
+        {
+            let mut block = [0_u8; BLAKE3_BLOCK_LEN];
+            block[..prefix_tail.len()].copy_from_slice(prefix_tail);
+            block[prefix_tail.len()..tail_head_len].copy_from_slice(&header);
+            block[tail_head_len..rem_len].copy_from_slice(tag.as_bytes());
+            let mut cv = cached_trial_block0_cv(&master_seed.0, slot);
+            let block_len = u32::try_from(rem_len).unwrap_or(BLAKE3_BLOCK_LEN_U32);
+            blake3_compress_chunk0_outlined(
+                &mut cv,
+                &le_words(&block),
+                block_len,
+                BLAKE3_KEYED_END_FLAGS,
+            );
+            return DerivedSeed(le_bytes_from_words_32(&cv));
+        }
+        SeedDeriver::new(master_seed).derive_with_tail(prefix, &header, tag.as_bytes())
     }
 
     /// Samples the first uniform value in `[0, 1)` from the independent
