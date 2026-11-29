@@ -217,21 +217,16 @@ fn retention_keeps_exactly_the_policy_subsequence_in_order() {
         let default = retain_records(records.clone(), RetentionPolicy::default());
         assert_eq!(default.len(), 0, "case {case}");
         let failures = retain_records(records.clone(), RetentionPolicy::FailuresOnly);
-        let expected: Vec<_> = records.iter().filter(|rec| rec.result.is_err()).collect();
-        assert_eq!(failures.len(), expected.len());
-        for (got, want) in failures.iter().zip(expected) {
-            assert_eq!(
-                (got.key, got.replay, &got.result),
-                (want.key, want.replay, &want.result)
-            );
-        }
         let all = retain_records(records.clone(), RetentionPolicy::All);
-        assert_eq!(all.len(), records.len());
-        for (got, want) in all.iter().zip(&records) {
-            assert_eq!(
-                (got.key, got.replay, &got.result),
-                (want.key, want.replay, &want.result)
-            );
+        let failed: Vec<_> = records.iter().filter(|rec| rec.result.is_err()).collect();
+        for (kept, expected) in [(failures, failed), (all, records.iter().collect())] {
+            assert_eq!(kept.len(), expected.len());
+            for (got, want) in kept.iter().zip(expected) {
+                assert_eq!(
+                    (got.key, got.replay, &got.result),
+                    (want.key, want.replay, &want.result)
+                );
+            }
         }
     }
 }
@@ -1566,19 +1561,17 @@ fn quantile_and_cvar_are_order_independent_monotonic_and_bracketed() {
         let mut shuffled = values.clone();
         shuffle(&mut r, &mut shuffled);
 
-        let a = QuantileReducer::from_results(values.iter().copied())
-            .unwrap_or_else(|e| panic!("case {case}: {e}"));
-        let b = QuantileReducer::from_results(shuffled.iter().copied())
-            .unwrap_or_else(|e| panic!("case {case}: {e}"));
+        let reduce = |values: &[f64]| {
+            QuantileReducer::from_results(values.iter().copied())
+                .unwrap_or_else(|e| panic!("case {case}: {e}"))
+        };
+        let (a, b) = (reduce(&values), reduce(&shuffled));
         assert_eq!(a, b, "case {case}: permutation changed summary");
 
         let split = r.random_range(0..=len);
         if split > 0 && split < len {
-            let left = QuantileReducer::from_results(values[..split].iter().copied())
-                .unwrap_or_else(|e| panic!("case {case}: left: {e}"));
-            let right = QuantileReducer::from_results(values[split..].iter().copied())
-                .unwrap_or_else(|e| panic!("case {case}: right: {e}"));
-            assert_eq!(a, left.merged(&right), "case {case}: merge mismatch");
+            let merged = reduce(&values[..split]).merged(&reduce(&values[split..]));
+            assert_eq!(a, merged, "case {case}: merge mismatch");
         }
 
         let scale = a.max().abs().max(a.min().abs()).max(1.0);
@@ -1620,19 +1613,23 @@ fn quantile_and_cvar_are_order_independent_monotonic_and_bracketed() {
 // swapping baseline and challenger, and tracks wins + ties == usable_pairs.
 #[test]
 fn paired_comparison_is_order_independent_and_antisymmetric() {
-    use simul::experiment::{TrialSpec, compare_paired_scalar};
+    use simul::experiment::compare_paired_scalar;
 
     for case in 0..300_u64 {
         let mut r = rng(150_000 + case);
         let seed = master(&mut r);
         let count = r.random_range(1..30_u32);
         let group = r.random::<u64>();
-        let base_specs: Vec<TrialSpec<i32>> = (0..count)
-            .map(|rep| TrialSpec::new(CandidateId::new(10), ReplicationId::new(rep), group, 0))
-            .collect();
-        let chal_specs: Vec<TrialSpec<i32>> = (0..count)
-            .map(|rep| TrialSpec::new(CandidateId::new(20), ReplicationId::new(rep), group, 1))
-            .collect();
+        let specs = move |candidate, kind| {
+            (0..count).map(move |rep| {
+                TrialSpec::new(
+                    CandidateId::new(candidate),
+                    ReplicationId::new(rep),
+                    group,
+                    kind,
+                )
+            })
+        };
         let eval_fn = |&kind: &i32, ctx: &TrialContext| {
             let base = ctx
                 .common_rng(TrialStream::TrialNoise, "base")
@@ -1648,40 +1645,31 @@ fn paired_comparison_is_order_independent_and_antisymmetric() {
             };
             Ok::<f64, ()>(base + shift)
         };
-        let mut base_records = serial(case, seed, base_specs, eval_fn);
-        let mut chal_records = serial(case, seed, chal_specs, eval_fn);
-        let forward = compare_paired_scalar(
-            &base_records,
-            &chal_records,
-            |&v| v,
-            FailurePolicy::RejectCandidate,
-            NonFinitePolicy::RejectCandidate,
-        )
-        .unwrap_or_else(|e| panic!("case {case}: forward: {e}"));
+        let mut base_records = serial(case, seed, specs(10, 0), eval_fn);
+        let mut chal_records = serial(case, seed, specs(20, 1), eval_fn);
+        let compare = |baseline: &[TrialRecord<f64, ()>],
+                       challenger: &[TrialRecord<f64, ()>],
+                       label: &str| {
+            compare_paired_scalar(
+                baseline,
+                challenger,
+                |&v| v,
+                FailurePolicy::RejectCandidate,
+                NonFinitePolicy::RejectCandidate,
+            )
+            .unwrap_or_else(|e| panic!("case {case}: {label}: {e}"))
+        };
+        let forward = compare(&base_records, &chal_records, "forward");
 
         shuffle(&mut r, &mut base_records);
         shuffle(&mut r, &mut chal_records);
-        let shuffled = compare_paired_scalar(
-            &base_records,
-            &chal_records,
-            |&v| v,
-            FailurePolicy::RejectCandidate,
-            NonFinitePolicy::RejectCandidate,
-        )
-        .unwrap_or_else(|e| panic!("case {case}: shuffled: {e}"));
+        let shuffled = compare(&base_records, &chal_records, "shuffled");
         assert_eq!(
             forward, shuffled,
             "case {case}: order changed paired summary"
         );
 
-        let reversed = compare_paired_scalar(
-            &chal_records,
-            &base_records,
-            |&v| v,
-            FailurePolicy::RejectCandidate,
-            NonFinitePolicy::RejectCandidate,
-        )
-        .unwrap_or_else(|e| panic!("case {case}: reversed: {e}"));
+        let reversed = compare(&chal_records, &base_records, "reversed");
         assert_eq!(
             forward.challenger_wins() + forward.baseline_wins() + forward.ties(),
             forward.usable_pairs(),
@@ -1764,18 +1752,13 @@ fn pareto_frontier_is_order_independent_non_dominated_and_complete() {
 
         // For 2D cases, incremental insertions never decrease hypervolume.
         if dims == 2 {
-            let reference = [
-                if directions[0] == ObjectiveDirection::Maximize {
+            let reference = std::array::from_fn(|d| {
+                if directions[d] == ObjectiveDirection::Maximize {
                     -10.0
                 } else {
                     10.0
-                },
-                if directions[1] == ObjectiveDirection::Maximize {
-                    -10.0
-                } else {
-                    10.0
-                },
-            ];
+                }
+            });
             let mut archive = ParetoArchive::new(directions)
                 .unwrap_or_else(|e| panic!("case {case}: archive: {e}"));
             let mut prev_hv = 0.0_f64;
