@@ -177,20 +177,13 @@ impl FaultPlan {
     /// When a segment sent at `now` is lost to a partition, returns when its
     /// retransmission finally gets through: Linux retries after the RTO and
     /// doubles the wait each time, up to `rto_max`.
-    fn retransmit_time(
-        &self,
-        cross_region: bool,
-        now: Tick,
-        rtt: Tick,
-        rto: f64,
-        rto_max: f64,
-    ) -> Option<Tick> {
+    fn retransmit_time(&self, now: Tick, rtt: Tick, rto: f64, rto_max: f64) -> Option<Tick> {
         let blocked = |start: Tick| {
             self.outages
                 .iter()
                 .any(|window| window.overlaps(start, start + rtt.max(1)))
         };
-        if !cross_region || !blocked(now) {
+        if !blocked(now) {
             return None;
         }
         let mut wait = rto;
@@ -466,16 +459,15 @@ impl Flow {
         self.sent_total += sent;
 
         let rtt = self.rtt_s();
-        let (deliver_after, ack_after) = if self.path.cross_region && !faults.outages.is_empty() {
-            if let Some(resume) =
-                faults.retransmit_time(true, now, ticks(rtt), self.rto_s(tcp), tcp.rto_max_s)
-            {
-                self.on_timeout(resume, tcp);
-                let wait = secs(resume - now);
-                (wait + self.one_way_s, wait + rtt)
-            } else {
-                self.deliver_without_outage(now, sent, rtt, tcp, faults, rng)
-            }
+        let resume = if self.path.cross_region && !faults.outages.is_empty() {
+            faults.retransmit_time(now, ticks(rtt), self.rto_s(tcp), tcp.rto_max_s)
+        } else {
+            None
+        };
+        let (deliver_after, ack_after) = if let Some(resume) = resume {
+            self.on_timeout(resume, tcp);
+            let wait = secs(resume - now);
+            (wait + self.one_way_s, wait + rtt)
         } else {
             self.deliver_without_outage(now, sent, rtt, tcp, faults, rng)
         };
