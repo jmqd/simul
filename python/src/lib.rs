@@ -59,12 +59,10 @@ impl fmt::Debug for PyPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::None => f.write_str("None"),
-            Self::Obj(obj) => Python::attach(|py| match obj.bind(py).repr() {
-                Ok(r) => match r.to_cow() {
-                    Ok(text) => f.write_str(&text),
-                    Err(_) => f.write_str("<pyobject>"),
-                },
-                Err(_) => f.write_str("<pyobject>"),
+            Self::Obj(obj) => Python::attach(|py| {
+                let repr = obj.bind(py).repr();
+                let text = repr.as_ref().ok().and_then(|r| r.to_cow().ok());
+                f.write_str(text.as_deref().unwrap_or("<pyobject>"))
             }),
         }
     }
@@ -417,6 +415,13 @@ impl PyCustomAgent {
         }
     }
 
+    /// Python reference count of the cached context when only this agent and
+    /// the cached argument tuples hold it.
+    fn expected_ctx_rc(&self) -> isize {
+        1 + isize::from(self.reusable_tick_args.is_some())
+            + isize::from(self.reusable_msg_args.is_some())
+    }
+
     /// Acquires a `Py<PyAgentContext>`, reusing the cached Python shell when no
     /// Python reference escaped the previous callback.
     #[allow(clippy::too_many_arguments)]
@@ -430,9 +435,7 @@ impl PyCustomAgent {
         stream_root: Option<AgentStreams>,
         actions: Vec<PendingAction>,
     ) -> PyResult<Py<PyAgentContext>> {
-        let expected_rc = 1
-            + isize::from(self.reusable_tick_args.is_some())
-            + isize::from(self.reusable_msg_args.is_some());
+        let expected_rc = self.expected_ctx_rc();
         if let Some(existing) = self.reusable_ctx.take() {
             if py_refcnt(py, &existing) == expected_rc {
                 {
@@ -449,10 +452,8 @@ impl PyCustomAgent {
                 }
                 return Ok(existing);
             }
-            // External reference escaped; discard cached arg tuples pointing at old ctx.
-            self.reusable_tick_args = None;
-            self.reusable_msg_args = None;
         }
+        // No reusable ctx; discard cached arg tuples pointing at any old ctx.
         self.reusable_tick_args = None;
         self.reusable_msg_args = None;
         let py_name = self
@@ -500,7 +501,6 @@ impl PyCustomAgent {
                 }
                 return Ok(existing);
             }
-            self.reusable_msg_args = None;
         }
         self.reusable_msg_args = None;
         Py::new(
@@ -553,12 +553,7 @@ impl PyCustomAgent {
     }
 
     /// Invokes a Python callback method (`on_message` or `on_tick`) if defined.
-    fn invoke(
-        &mut self,
-        ctx: &mut AgentContext<'_, PyPayload>,
-        is_message: bool,
-        msg: Option<&Message<PyPayload>>,
-    ) {
+    fn invoke(&mut self, ctx: &mut AgentContext<'_, PyPayload>, msg: Option<&Message<PyPayload>>) {
         let tick = ctx.time();
         if self.last_rng_tick != Some(tick) {
             self.last_rng_tick = Some(tick);
@@ -577,7 +572,7 @@ impl PyCustomAgent {
         let result: Result<(u64, u64, Option<AgentStreams>, Vec<PendingAction>), PyErr> =
             Python::attach(|py| {
                 let bound_obj = self.obj.bind(py);
-                let method_name = if is_message {
+                let method_name = if msg.is_some() {
                     pyo3::intern!(py, "on_message")
                 } else {
                     pyo3::intern!(py, "on_tick")
@@ -602,10 +597,7 @@ impl PyCustomAgent {
                         std::mem::take(&mut borrowed.actions),
                     )
                 };
-                let expected_ctx_rc = 1
-                    + isize::from(self.reusable_tick_args.is_some())
-                    + isize::from(self.reusable_msg_args.is_some());
-                if py_refcnt(py, &py_ctx) == expected_ctx_rc {
+                if py_refcnt(py, &py_ctx) == self.expected_ctx_rc() {
                     py_ctx.borrow_mut(py).rng = None;
                     self.reusable_ctx = Some(py_ctx);
                 } else {
@@ -625,10 +617,8 @@ impl PyCustomAgent {
                 self.actions_buf = actions;
             }
             Err(err) => {
-                if let Ok(mut guard) = self.error_slot.lock() {
-                    if guard.is_none() {
-                        *guard = Some(err);
-                    }
+                if let Ok(mut slot) = self.error_slot.lock() {
+                    slot.get_or_insert(err);
                 }
                 ctx.send_halt_interrupt(PY_ERROR_SENTINEL);
             }
@@ -638,11 +628,11 @@ impl PyCustomAgent {
 
 impl Agent<PyPayload> for PyCustomAgent {
     fn on_message(&mut self, ctx: &mut AgentContext<'_, PyPayload>, msg: &Message<PyPayload>) {
-        self.invoke(ctx, true, Some(msg));
+        self.invoke(ctx, Some(msg));
     }
 
     fn on_tick(&mut self, ctx: &mut AgentContext<'_, PyPayload>) {
-        self.invoke(ctx, false, None);
+        self.invoke(ctx, None);
     }
 }
 
