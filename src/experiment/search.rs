@@ -604,6 +604,10 @@ fn check_monotonic_candidate(
     }
 }
 
+/// Most proposals [`SeededRandomSearch`] reserves space for up front in one
+/// `ask`; larger batches grow on demand.
+const MAX_ASK_RESERVATION: usize = 1024;
+
 impl<C, S, P, G> SearchStrategy<C, S> for SeededRandomSearch<C, S, P, G>
 where
     C: Clone,
@@ -617,8 +621,11 @@ where
         if count == 0 {
             return Vec::new();
         }
-        let mut asked = Vec::with_capacity(count);
-        self.pending.window.reserve(count);
+        // `count` may be astronomically large (`ask(usize::MAX)` on an
+        // unbounded budget); reserve a bounded prefix and let the buffers grow.
+        let reserve = count.min(MAX_ASK_RESERVATION);
+        let mut asked = Vec::with_capacity(reserve);
+        self.pending.window.reserve(reserve);
         // Roll back newly pushed proposals if the generator or `Clone` panics,
         // leaving no outstanding tokens the caller never received.
         let mut rollback = PendingRollback {
@@ -1340,6 +1347,25 @@ mod tests {
         let retried = search.ask(3);
         let mut fresh = SeededRandomSearch::new(seed, 3, TrialRng::next_u64, MaxI32);
         assert_eq!(fresh.ask(3), retried);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn unbounded_ask_starts_proposing_without_reserving_the_whole_limit() {
+        let mut calls = 0_u32;
+        let generator = |rng: &mut TrialRng| {
+            calls += 1;
+            assert_ne!(calls, 3, "generator stopped");
+            rng.next_u64()
+        };
+        let mut search =
+            SeededRandomSearch::new(MasterSeed::from_u64(88), u64::MAX, generator, MaxI32);
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search.ask(usize::MAX)));
+        assert!(outcome.is_err());
+        assert_eq!(0, search.status().asked);
+        drop(search);
+        assert_eq!(3, calls);
     }
 
     #[test]
