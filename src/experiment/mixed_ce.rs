@@ -61,7 +61,8 @@ pub enum MixedDimension {
         min_probability: f64,
     },
     /// Bounded ordered integer parameter in `min..=max`, modeled by an ordinal
-    /// reflected Gaussian quantized to integers.
+    /// reflected Gaussian on `[0, 1]` split into `max - min + 1` equal-width
+    /// bins, so every integer (endpoints included) gets the same unit width.
     Integer {
         /// Inclusive lower bound.
         min: i64,
@@ -349,13 +350,15 @@ enum DimState {
         /// Floor per category.
         min_probability: f64,
     },
-    /// Bounded integer represented by a normalized reflected Gaussian on `[0, 1]`.
+    /// Bounded integer represented by a normalized reflected Gaussian on
+    /// `[0, 1]`, where integer `v` owns the bin
+    /// `[(v - min) / bins, (v - min + 1) / bins)` with `bins = max - min + 1`.
     Integer {
         /// Inclusive lower integer bound.
         min: i64,
         /// Inclusive upper integer bound.
         max: i64,
-        /// Normalized mean in `[0, 1]`.
+        /// Normalized mean in `[0, 1]` (bin centers map back to integers).
         mean: f64,
         /// Normalized standard deviation.
         std: f64,
@@ -531,6 +534,9 @@ impl MixedCrossEntropyOptimizer {
 
     /// Returns the current mean in user coordinates for a continuous, circular,
     /// or integer `dimension`, or `None` if out of range or categorical.
+    ///
+    /// Integer means are continuous on `[min - 0.5, max + 0.5]`: each integer
+    /// `v` owns the unit interval `[v - 0.5, v + 0.5)`.
     #[must_use]
     pub fn dimension_mean(&self, dimension: usize) -> Option<f64> {
         match self.dims.get(dimension)? {
@@ -541,7 +547,7 @@ impl MixedCrossEntropyOptimizer {
                 lower, upper, mean, ..
             } => Some(denormalize(*mean, *lower, *upper)),
             DimState::Integer { min, max, mean, .. } => {
-                Some(denormalize(*mean, *min as f64, *max as f64))
+                Some(mean.mul_add(integer_bins(*min, *max), *min as f64 - 0.5))
             }
             DimState::Categorical { .. } => None,
         }
@@ -633,15 +639,15 @@ fn fit_dimension(
             min_std,
         } => {
             if *min == *max {
-                *mean = 0.0;
+                *mean = 0.5;
                 *std = *min_std;
                 return;
             }
-            let (lo, hi) = (*min as f64, *max as f64);
+            let bins = integer_bins(*min, *max);
             let units = elites
                 .iter()
                 .filter_map(|s| s.point[dim_index].as_i64())
-                .map(|v| normalize_to_unit(v as f64, lo, hi));
+                .map(|v| (v.abs_diff(*min) as f64 + 0.5) / bins);
             with_units(units, elites.len(), |units| {
                 fit_linear(units, mean, std, *min_std, weights);
             });
@@ -892,18 +898,18 @@ fn build_dim_state(
             if min > max {
                 return Err(invalid);
             }
-            let span = (max as f64) - (min as f64);
-            let min_std = if span > 0.0 {
-                (0.25 / span).min(0.25)
-            } else {
-                0.0
-            };
+            let varied = min < max;
             Ok(DimState::Integer {
                 min,
                 max,
                 mean: 0.5,
-                std: if span > 0.0 { 0.3 } else { 0.0 },
-                min_std,
+                std: if varied { 0.3 } else { 0.0 },
+                // A quarter of one integer bin.
+                min_std: if varied {
+                    0.25 / integer_bins(min, max)
+                } else {
+                    0.0
+                },
             })
         }
     }
@@ -966,10 +972,10 @@ fn sample_dim<Random: Rng + ?Sized>(state: &DimState, rng: &mut Random) -> Mixed
             }
             let z: f64 = rng.sample(StandardNormal);
             let u = reflect_unit(std.mul_add(z, *mean));
-            let raw = denormalize(u, *min as f64, *max as f64).round();
-            #[allow(clippy::cast_possible_truncation)]
-            let value = (raw as i64).clamp(*min, *max);
-            MixedValue::Integer(value)
+            // `u == 1.0` lands one past the last bin; `min(max)` folds it back.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let offset = (u * integer_bins(*min, *max)).floor() as u64;
+            MixedValue::Integer(min.saturating_add_unsigned(offset).min(*max))
         }
     }
 }
@@ -1032,6 +1038,13 @@ fn validate_mixed_samples(
         valid += 1;
     }
     Ok(valid)
+}
+
+/// Number of equal-width unit-interval bins for integer dimension
+/// `min..=max`.
+#[inline]
+const fn integer_bins(min: i64, max: i64) -> f64 {
+    max.abs_diff(min) as f64 + 1.0
 }
 
 /// Maps `value` from `[lower, upper]` into `[0, 1]`.
@@ -1311,6 +1324,66 @@ mod tests {
             let ub = opt_b.tell(&mut samples_b).expect("tell b");
             assert_eq!(ua, ub);
             assert_eq!(opt_a, opt_b);
+        }
+    }
+
+    #[test]
+    fn mixed_integer_bins_are_equal_width_including_endpoints() {
+        // A very wide reflected Gaussian is ~uniform on [0, 1], so every integer
+        // must be drawn at ~1/5 rate; rounding would halve the endpoints' rate.
+        let state = DimState::Integer {
+            min: -2,
+            max: 2,
+            mean: 0.5,
+            std: 10.0,
+            min_std: 0.0,
+        };
+        let mut rng = SeedDeriver::new(MasterSeed::from_u64(11))
+            .proposal_seed(0)
+            .rng();
+        let draws = 50_000_usize;
+        let mut counts = [0_usize; 5];
+        for _ in 0..draws {
+            let value = sample_dim(&state, &mut rng).as_i64().expect("integer");
+            counts[usize::try_from(value + 2).expect("in range")] += 1;
+        }
+        let expected = draws as f64 / 5.0;
+        for (offset, &count) in counts.iter().enumerate() {
+            assert!(
+                (count as f64 - expected).abs() < 0.1 * expected,
+                "integer {offset} - 2 drawn {count} times; expected ~{expected}: {counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_integer_fit_mean_and_sampling_share_one_mapping() {
+        let config = MixedCrossEntropyConfig::new(vec![MixedDimension::integer(0, 9)])
+            .with_elite_fraction(1.0)
+            .with_learning_rate(1.0);
+        let fresh = MixedCrossEntropyOptimizer::new(&config).expect("valid");
+        assert!((fresh.dimension_mean(0).expect("mean") - 4.5).abs() < 1e-12);
+        let mut rng = SeedDeriver::new(MasterSeed::from_u64(5))
+            .proposal_seed(0)
+            .rng();
+        for target in [0, 4, 9] {
+            let mut opt = fresh.clone();
+            let mut samples: Vec<_> = (0..8)
+                .map(|_| MixedCrossEntropySample::new(vec![MixedValue::Integer(target)], 1.0))
+                .collect();
+            opt.tell(&mut samples).expect("tell");
+            let mean = opt.dimension_mean(0).expect("mean");
+            assert!(
+                (mean - target as f64).abs() < 1e-9,
+                "target {target}: mean {mean}"
+            );
+            // The std floor is a quarter bin, so nearly every draw stays on target.
+            let hits = opt
+                .ask_batch(&mut rng, 1000)
+                .iter()
+                .filter(|pt| pt[0].as_i64() == Some(target))
+                .count();
+            assert!(hits >= 900, "target {target}: {hits}/1000 draws on target");
         }
     }
 }
