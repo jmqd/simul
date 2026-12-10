@@ -825,6 +825,10 @@ pub fn sample_latin_hypercube(
 /// [`sample_sobol_scrambled`].
 pub const MAX_SOBOL_DIMENSIONS: usize = 32;
 
+/// Maximum number of samples supported by [`sample_sobol`] and
+/// [`sample_sobol_scrambled`]: the period of a 32-bit Sobol sequence.
+pub const MAX_SOBOL_SAMPLES: u64 = 1 << 32;
+
 /// Invalid configuration supplied to [`sample_sobol`] or
 /// [`sample_sobol_scrambled`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -837,6 +841,13 @@ pub enum SobolError {
         requested: usize,
         /// Maximum supported dimension count.
         max: usize,
+    },
+    /// More samples were requested than [`MAX_SOBOL_SAMPLES`].
+    TooManySamples {
+        /// Requested sample count.
+        requested: usize,
+        /// Maximum supported sample count.
+        max: u64,
     },
 }
 
@@ -854,6 +865,10 @@ impl fmt::Display for SobolError {
                 formatter,
                 "Sobol sampler supports at most {max} dimensions, got {requested}"
             ),
+            Self::TooManySamples { requested, max } => write!(
+                formatter,
+                "Sobol sampler supports at most {max} samples, got {requested}"
+            ),
         }
     }
 }
@@ -862,7 +877,7 @@ impl std::error::Error for SobolError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidBounds(source) => Some(source),
-            Self::TooManyDimensions { .. } => None,
+            Self::TooManyDimensions { .. } | Self::TooManySamples { .. } => None,
         }
     }
 }
@@ -1082,8 +1097,8 @@ const fn build_sobol_directions() -> [[u32; MAX_SOBOL_DIMENSIONS]; 32] {
 /// Compile-time Sobol direction numbers indexed as `[bit][dimension]`.
 const SOBOL_DIRECTIONS: [[u32; MAX_SOBOL_DIMENSIONS]; 32] = build_sobol_directions();
 
-/// Validates bounds and dimension count for Sobol samplers.
-fn validate_sobol_bounds(bounds: &[(f64, f64)]) -> Result<(), SobolError> {
+/// Validates bounds, dimension count, and sample count for Sobol samplers.
+fn validate_sobol(samples: usize, bounds: &[(f64, f64)]) -> Result<(), SobolError> {
     validate_bounds(bounds)?;
     if bounds.len() > MAX_SOBOL_DIMENSIONS {
         return Err(SobolError::TooManyDimensions {
@@ -1091,10 +1106,19 @@ fn validate_sobol_bounds(bounds: &[(f64, f64)]) -> Result<(), SobolError> {
             max: MAX_SOBOL_DIMENSIONS,
         });
     }
+    if u64::try_from(samples).unwrap_or(u64::MAX) > MAX_SOBOL_SAMPLES {
+        return Err(SobolError::TooManySamples {
+            requested: samples,
+            max: MAX_SOBOL_SAMPLES,
+        });
+    }
     Ok(())
 }
 
 /// Visits the first `samples` Gray-code Sobol states, starting from `state`.
+///
+/// `samples` must not exceed [`MAX_SOBOL_SAMPLES`]: every index below `2^32`
+/// has a direction row for its lowest set bit.
 #[inline]
 fn for_each_sobol_state(state: &mut [u32], samples: usize, mut visit: impl FnMut(&[u32])) {
     visit(state);
@@ -1203,8 +1227,9 @@ fn generate_sobol_validated(
 /// # Errors
 ///
 /// Returns [`SobolError::InvalidBounds`] when any bound is non-finite or
-/// reversed, or [`SobolError::TooManyDimensions`] when `bounds.len()` exceeds
-/// [`MAX_SOBOL_DIMENSIONS`].
+/// reversed, [`SobolError::TooManyDimensions`] when `bounds.len()` exceeds
+/// [`MAX_SOBOL_DIMENSIONS`], or [`SobolError::TooManySamples`] when `samples`
+/// exceeds [`MAX_SOBOL_SAMPLES`].
 ///
 /// ```
 /// use simul::experiment::search::sample_sobol;
@@ -1215,7 +1240,7 @@ fn generate_sobol_validated(
 /// # Ok::<(), simul::experiment::search::SobolError>(())
 /// ```
 pub fn sample_sobol(samples: usize, bounds: &[(f64, f64)]) -> Result<Vec<Vec<f64>>, SobolError> {
-    validate_sobol_bounds(bounds)?;
+    validate_sobol(samples, bounds)?;
     Ok(generate_sobol_validated(
         samples,
         bounds,
@@ -1233,13 +1258,16 @@ pub fn sample_sobol(samples: usize, bounds: &[(f64, f64)]) -> Result<Vec<Vec<f64
 ///
 /// # Errors
 ///
-/// Returns [`SobolError`] under the same conditions as [`sample_sobol`].
+/// Returns [`SobolError::InvalidBounds`] when any bound is non-finite or
+/// reversed, [`SobolError::TooManyDimensions`] when `bounds.len()` exceeds
+/// [`MAX_SOBOL_DIMENSIONS`], or [`SobolError::TooManySamples`] when `samples`
+/// exceeds [`MAX_SOBOL_SAMPLES`].
 pub fn sample_sobol_scrambled(
     master_seed: MasterSeed,
     samples: usize,
     bounds: &[(f64, f64)],
 ) -> Result<Vec<Vec<f64>>, SobolError> {
-    validate_sobol_bounds(bounds)?;
+    validate_sobol(samples, bounds)?;
     let deriver = SeedDeriver::new(master_seed);
     let mut shifts = [0_u32; MAX_SOBOL_DIMENSIONS];
     for (slot, dimension) in shifts[..bounds.len()].iter_mut().zip(0_u64..) {
@@ -1717,6 +1745,10 @@ mod tests {
                 requested: 40,
                 max: MAX_SOBOL_DIMENSIONS,
             },
+            SobolError::TooManySamples {
+                requested: 5,
+                max: MAX_SOBOL_SAMPLES,
+            },
         ] {
             let boxed: Box<dyn std::error::Error> = Box::new(error);
             assert_ne!("", boxed.to_string());
@@ -1993,6 +2025,22 @@ mod tests {
             }
         }
         assert_eq!(REFERENCE_CHECKSUMS, checksums);
+    }
+
+    #[test]
+    fn sobol_rejects_sample_counts_beyond_the_32_bit_period_before_allocating() {
+        let Ok(requested) = usize::try_from(MAX_SOBOL_SAMPLES + 1) else {
+            return;
+        };
+        let expected = Err(SobolError::TooManySamples {
+            requested,
+            max: MAX_SOBOL_SAMPLES,
+        });
+        assert_eq!(expected, sample_sobol(requested, &[(0.0, 1.0)]));
+        assert_eq!(
+            expected,
+            sample_sobol_scrambled(MasterSeed::from_u64(1), requested, &[(0.0, 1.0)])
+        );
     }
 
     #[test]
