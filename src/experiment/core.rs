@@ -1298,7 +1298,11 @@ pub enum RunError {
     /// Explicit batch storage could not be allocated.
     Allocation(std::collections::TryReserveError),
     /// The serial evaluator panicked; partial output was discarded.
-    WorkloadPanic,
+    WorkloadPanic {
+        /// The trial whose evaluation panicked; every earlier trial in
+        /// canonical order was evaluated.
+        trial: TrialId,
+    },
 }
 
 impl fmt::Display for RunError {
@@ -1308,8 +1312,10 @@ impl fmt::Display for RunError {
             Self::BatchLimitExceeded { limit } => {
                 write!(formatter, "batch exceeds the record limit of {limit}")
             }
-            Self::Allocation(source) => write!(formatter, "batch allocation failed: {source}"),
-            Self::WorkloadPanic => formatter.write_str("serial evaluator panicked"),
+            Self::Allocation(_) => formatter.write_str("batch allocation failed"),
+            Self::WorkloadPanic { trial } => {
+                write!(formatter, "serial evaluator panicked on trial {trial:?}")
+            }
         }
     }
 }
@@ -1318,7 +1324,9 @@ impl std::error::Error for RunError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Allocation(source) => Some(source),
-            Self::DuplicateTrial(_) | Self::BatchLimitExceeded { .. } | Self::WorkloadPanic => None,
+            Self::DuplicateTrial(_)
+            | Self::BatchLimitExceeded { .. }
+            | Self::WorkloadPanic { .. } => None,
         }
     }
 }
@@ -1385,8 +1393,14 @@ pub fn run_serial_bounded<C, O, E>(
     records
         .try_reserve_exact(ordered.len())
         .map_err(RunError::Allocation)?;
+    let Some(mut current) = ordered.first().map(TrialSpec::key) else {
+        return Ok(records);
+    };
+    // One catch around the whole loop keeps unwinding machinery off the
+    // per-trial path; `current` names the trial a caught panic came from.
     catch_callback(|| {
         for trial in ordered {
+            current = trial.key;
             let context = TrialContext::new(master_seed, trial.key, trial.common_random_group);
             let result = evaluate(&trial.candidate, &context);
             records.push(TrialRecord {
@@ -1396,7 +1410,7 @@ pub fn run_serial_bounded<C, O, E>(
             });
         }
     })
-    .map_err(|()| RunError::WorkloadPanic)?;
+    .map_err(|()| RunError::WorkloadPanic { trial: current })?;
     Ok(records)
 }
 
@@ -1599,13 +1613,13 @@ pub enum ParallelRunError<WE> {
 }
 
 #[cfg(feature = "parallel")]
-impl<WE: fmt::Display> fmt::Display for ParallelRunError<WE> {
+impl<WE> fmt::Display for ParallelRunError<WE> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Batch(source) => write!(formatter, "invalid parallel batch: {source}"),
-            Self::Pool(source) => write!(formatter, "worker pool construction failed: {source}"),
-            Self::WorkerInitialization { worker, source } => {
-                write!(formatter, "worker {worker} initialization failed: {source}")
+            Self::Batch(_) => formatter.write_str("invalid parallel batch"),
+            Self::Pool(_) => formatter.write_str("worker pool construction failed"),
+            Self::WorkerInitialization { worker, .. } => {
+                write!(formatter, "worker {worker} initialization failed")
             }
             Self::WorkerFactoryPanic { worker } => {
                 write!(formatter, "worker {worker} factory panicked")
@@ -3232,6 +3246,36 @@ mod tests {
         ] {
             let boxed: Box<dyn std::error::Error> = Box::new(error);
             assert_ne!("", boxed.to_string());
+        }
+    }
+
+    #[test]
+    fn wrapping_errors_expose_source_without_repeating_it() {
+        use std::error::Error as _;
+
+        let reserve = Vec::<u8>::new()
+            .try_reserve(usize::MAX)
+            .expect_err("reserving usize::MAX bytes overflows capacity");
+        let source_text = reserve.to_string();
+
+        let allocation = RunError::Allocation(reserve);
+        assert!(!allocation.to_string().contains(&source_text));
+        assert_eq!(
+            Some(source_text),
+            allocation.source().map(ToString::to_string)
+        );
+
+        #[cfg(feature = "parallel")]
+        {
+            let batch = ParallelRunError::<fmt::Error>::Batch(allocation);
+            let initialization = ParallelRunError::WorkerInitialization {
+                worker: 3,
+                source: fmt::Error,
+            };
+            for error in [batch, initialization] {
+                let source = error.source().expect("wrapper exposes its source");
+                assert!(!error.to_string().contains(&source.to_string()));
+            }
         }
     }
 

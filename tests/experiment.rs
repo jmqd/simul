@@ -141,7 +141,11 @@ fn serial_workload_panic_discards_partial_results_without_retry() {
         assert_ne!(evaluations, 2, "workload panic");
         Ok::<_, Infallible>(())
     });
-    assert!(matches!(result, Err(RunError::WorkloadPanic)));
+    // Canonical order is (2, 0), (2, 1), ...; the second evaluation panics.
+    assert!(matches!(
+        result,
+        Err(RunError::WorkloadPanic { trial: id }) if id == trial(2, 1).key()
+    ));
     assert_eq!(evaluations, 2);
 }
 
@@ -157,7 +161,10 @@ fn serial_panic_with_panicking_payload_returns_workload_panic() {
     let result = run_serial(MASTER_SEED, trials(), |_, _| -> Result<(), Infallible> {
         std::panic::resume_unwind(Box::new(PayloadBomb))
     });
-    assert!(matches!(result, Err(RunError::WorkloadPanic)));
+    assert!(matches!(
+        result,
+        Err(RunError::WorkloadPanic { trial: id }) if id == trial(2, 0).key()
+    ));
 }
 
 #[cfg(feature = "parallel")]

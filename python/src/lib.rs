@@ -31,9 +31,17 @@ use simul_core::{
     DiscreteTime, Halt, RunOutcome, Simulation, SimulationMode, UnknownDestinationPolicy,
 };
 
-/// Converts any displayable error into a Python `ValueError`.
-fn value_err(err: impl fmt::Display) -> PyErr {
-    PyValueError::new_err(err.to_string())
+/// Converts an error into a Python `ValueError` whose message includes every
+/// cause, since Rust errors keep their causes out of `Display`.
+fn value_err(err: impl std::error::Error) -> PyErr {
+    let mut message = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    PyValueError::new_err(message)
 }
 
 /// Python object payload carried by simulation messages.

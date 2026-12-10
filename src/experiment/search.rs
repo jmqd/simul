@@ -867,7 +867,7 @@ impl From<BoundsError> for SobolError {
 impl fmt::Display for SobolError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidBounds(source) => write!(formatter, "invalid Sobol bounds: {source}"),
+            Self::InvalidBounds(_) => formatter.write_str("invalid Sobol bounds"),
             Self::TooManyDimensions { requested, max } => write!(
                 formatter,
                 "Sobol sampler supports at most {max} dimensions, got {requested}"
@@ -1779,6 +1779,14 @@ mod tests {
             let boxed: Box<dyn std::error::Error> = Box::new(error);
             assert_ne!("", boxed.to_string());
         }
+        // The bounds source is exposed via `source()`, not repeated in Display.
+        let source = BoundsError::Reversed { dimension: 3 };
+        let wrapped = SobolError::InvalidBounds(source);
+        assert!(!wrapped.to_string().contains(&source.to_string()));
+        assert_eq!(
+            Some(source.to_string()),
+            std::error::Error::source(&wrapped).map(ToString::to_string)
+        );
     }
 
     #[test]
