@@ -2,6 +2,7 @@
 //! hypervolume calculation.
 
 use super::CandidateId;
+use rustc_hash::FxHashSet;
 use std::fmt;
 
 /// Whether higher or lower values are preferred for one objective dimension.
@@ -32,7 +33,9 @@ pub enum ParetoError {
         /// Rejected value.
         value: f64,
     },
-    /// A candidate identity was already present on the frontier.
+    /// A candidate identity was already present on the frontier (for
+    /// [`ParetoArchive::insert`]) or repeated in the input (for
+    /// [`select_pareto_frontier`]).
     DuplicateCandidate(CandidateId),
 }
 
@@ -299,7 +302,8 @@ impl<C> ParetoArchive<C> {
     ///
     /// Returns [`ParetoError`] before mutating the archive if `objectives` has
     /// the wrong length, contains a non-finite value, or `candidate` is
-    /// already present on the frontier.
+    /// currently on the frontier. An identity that was rejected or evicted is
+    /// not tracked and may be inserted again.
     pub fn insert(
         &mut self,
         candidate: CandidateId,
@@ -614,13 +618,24 @@ fn improvement_margin(value: f64, reference: f64, direction: ObjectiveDirection)
 /// Returns `true` iff `left` strictly Pareto-dominates `right` under
 /// `directions`: at least as good on every objective and strictly better on at
 /// least one.
+///
+/// # Panics
+///
+/// Panics if `left`, `right`, and `directions` do not all have the same
+/// length.
 #[must_use]
 pub fn dominates(left: &[f64], right: &[f64], directions: &[ObjectiveDirection]) -> bool {
-    let len = left.len().min(right.len()).min(directions.len());
+    assert!(
+        left.len() == directions.len() && right.len() == directions.len(),
+        "dominates: objective lengths {} and {} must match {} directions",
+        left.len(),
+        right.len(),
+        directions.len()
+    );
     let mut strictly_better = false;
-    for index in 0..len {
-        let a = directed_sortable_u64(left[index], directions[index]);
-        let b = directed_sortable_u64(right[index], directions[index]);
+    for ((&l, &r), &direction) in left.iter().zip(right).zip(directions) {
+        let a = directed_sortable_u64(l, direction);
+        let b = directed_sortable_u64(r, direction);
         if a < b {
             return false;
         }
@@ -634,14 +649,19 @@ pub fn dominates(left: &[f64], right: &[f64], directions: &[ObjectiveDirection])
 ///
 /// # Errors
 ///
-/// Returns [`ParetoError`] when `directions` is empty or any candidate has an
-/// invalid objective vector or duplicate identity.
+/// Returns [`ParetoError`] when `directions` is empty, any candidate has an
+/// invalid objective vector, or any [`CandidateId`] appears more than once in
+/// `candidates` (regardless of order or dominance).
 pub fn select_pareto_frontier<C>(
     directions: &[ObjectiveDirection],
     candidates: impl IntoIterator<Item = (CandidateId, C, Vec<f64>)>,
 ) -> Result<Vec<ParetoEntry<C>>, ParetoError> {
     let mut archive = ParetoArchive::new(directions.to_vec())?;
+    let mut seen = FxHashSet::default();
     for (id, payload, objectives) in candidates {
+        if !seen.insert(id) {
+            return Err(ParetoError::DuplicateCandidate(id));
+        }
         archive.insert(id, payload, objectives)?;
     }
     Ok(archive.into_frontier())
@@ -777,5 +797,36 @@ mod tests {
         assert!(insert(&mut arch2, 4, "c", vec![1.0, 3.0]));
         assert_eq!(arch, arch2);
         assert_eq!(format!("{arch:?}"), format!("{arch2:?}"));
+    }
+
+    #[test]
+    fn select_pareto_frontier_rejects_repeated_ids_in_any_order() {
+        let directions = [ObjectiveDirection::Maximize; 2];
+        let id = CandidateId::new;
+        let forward = vec![
+            (id(1), (), vec![0.0, 0.0]),
+            (id(2), (), vec![5.0, 5.0]),
+            (id(1), (), vec![9.0, 9.0]),
+        ];
+        let mut reverse = forward.clone();
+        reverse.reverse();
+        for items in [forward, reverse] {
+            assert_eq!(
+                Err(ParetoError::DuplicateCandidate(id(1))),
+                select_pareto_frontier(&directions, items)
+            );
+        }
+
+        // The archive only tracks current frontier members: an evicted id may return.
+        let mut archive = maximize_2d();
+        assert!(insert(&mut archive, 1, (), vec![0.0, 0.0]));
+        assert!(insert(&mut archive, 2, (), vec![5.0, 5.0]));
+        assert!(insert(&mut archive, 1, (), vec![9.0, 9.0]));
+    }
+
+    #[test]
+    #[should_panic(expected = "must match")]
+    fn dominates_panics_on_length_mismatch() {
+        let _ = dominates(&[1.0, 0.0], &[0.0], &[ObjectiveDirection::Maximize; 2]);
     }
 }
