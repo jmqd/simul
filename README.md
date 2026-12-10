@@ -218,17 +218,19 @@ metrics, advances time, and decides when to halt. A `Simulation` is finished
 when its `Halt` condition holds (`Halt::AtTime(t)`, `Halt::Never`, or
 `Halt::when(predicate)`), or after the tick in which an agent calls
 `ctx.send_halt_interrupt(reason)`; `Simulation::halt_reason()` returns that
-reason. If a callback panics, the simulation becomes `SimulationMode::Failed`
-and refuses to run again; `Simulation::mode()` reports whether it is
-constructed, running, paused, completed, or failed.
+reason. A `Halt::Never` run also ends once no agent can ever act again. If a
+callback panics, the simulation becomes `SimulationMode::Failed` and refuses to
+run again; `Simulation::mode()` reports whether it is constructed, running,
+paused, completed, or failed.
 
 You can pause a run and resume it later. `simulation.run_until(t)` pauses once
 the time reaches tick `t`, without running it, unless the run ends first;
 `simulation.run_until_yield(max_time)` also pauses at any agent's
 `ctx.yield_control(tag)` decision point, so an external controller, such as a
-reinforcement-learning policy or a language model, can choose the next step.
-`run()`, `run_until`, or `run_until_yield` then continues exactly as one
-uninterrupted run would, still skipping quiet ticks.
+reinforcement-learning policy or a language model, can choose the next step;
+`run()` and `run_until` ignore yield points. `run()`, `run_until`, or
+`run_until_yield` then continues exactly as one uninterrupted run would, still
+skipping quiet ticks.
 
 A paused `Simulation` is a complete snapshot, so you can clone it to branch. To
 compare alternatives that differ only from a decision tick, run once to that
@@ -307,8 +309,9 @@ or any other computation.
   evaluation, and returns records ordered by `TrialId`.
   Batch independent candidates in one runner call. Pass `&candidate` to
   `FixedReplications::trials` to share large inputs without cloning their contents.
-- To replay a trial exactly, retain its `ReplayKey`, the candidate inputs, and
-  the evaluator configuration; seeds derive from the frozen V1 keyed
+- To replay a trial exactly, retain its `ReplayKey` (or its parts, for
+  `ReplayKey::new`), the candidate inputs, and the evaluator configuration;
+  seeds derive from the frozen V1 keyed
   BLAKE3/ChaCha12 protocol. Named common-random-number (CRN) streams give the
   candidates in one common-random group the same noise in each replication, so
   differences between candidates do not come from luck;
