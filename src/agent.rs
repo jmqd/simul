@@ -379,9 +379,10 @@ pub struct AgentState<M = ()> {
     /// First-in-first-out inbox of unhandled messages.
     ///
     /// Messages sent during a tick are appended at the end of that tick (or at
-    /// arrival for [`AgentContext::send_after`]). Awake agents pop at most one
-    /// message per tick; setting [`MessageProcessingStatus::InProgress`] puts
-    /// it back at the front.
+    /// arrival for [`AgentContext::send_after`]). Awake agents pop as many
+    /// messages per tick as their [`MessageDrain`] allows, one by default;
+    /// setting [`MessageProcessingStatus::InProgress`] puts the current one
+    /// back at the front.
     pub queue: VecDeque<Message<M>>,
 }
 
@@ -1203,13 +1204,15 @@ impl<M> AgentInitializer<M> {
 /// `M` is the simulation's message type; agents that never look at payloads
 /// can implement `Agent<M>` for every `M` and so serve any simulation.
 ///
-/// Each tick, an awake agent that has a queued message receives the oldest one
-/// through [`Agent::on_message`]. A `Proactive` agent then also gets
+/// Each tick, an awake agent that has queued messages receives the oldest
+/// through [`Agent::on_message`], and more in order as its [`MessageDrain`]
+/// allows (one by default). A `Proactive` agent then also gets
 /// [`Agent::on_tick`], whether or not it had a message. Sleeping and `Dead`
 /// agents get neither.
 pub trait Agent<M = ()>: std::fmt::Debug + DynClone + sealed::AsAny {
-    /// Handles the oldest queued message, at most once per tick. The message
-    /// counts as consumed afterwards unless the agent sets
+    /// Handles the oldest queued message; runs up to the agent's
+    /// [`MessageDrain`] limit per tick. The message counts as consumed
+    /// afterwards unless the agent sets
     /// [`MessageProcessingStatus::InProgress`]. The default does nothing.
     #[allow(unused_variables)]
     fn on_message(&mut self, ctx: &mut AgentContext<'_, M>, msg: &Message<M>) {}
