@@ -878,8 +878,8 @@ struct SobolDimSpec {
     init_m: [u32; 7],
 }
 
-/// Joe & Kuo (2008/2010) direction numbers for Sobol dimensions 1..32
-/// (dimension 0 is the base-2 van der Corput sequence).
+/// Joe & Kuo `new-joe-kuo-6.21201` direction numbers for Sobol dimensions
+/// 1..32 (dimension 0 is the base-2 van der Corput sequence).
 const SOBOL_DIM_SPECS: [SobolDimSpec; MAX_SOBOL_DIMENSIONS - 1] = [
     SobolDimSpec {
         degree: 1,
@@ -949,27 +949,27 @@ const SOBOL_DIM_SPECS: [SobolDimSpec; MAX_SOBOL_DIMENSIONS - 1] = [
     SobolDimSpec {
         degree: 6,
         poly_a: 13,
-        init_m: [1, 1, 5, 5, 19, 61, 0],
-    },
-    SobolDimSpec {
-        degree: 6,
-        poly_a: 16,
         init_m: [1, 1, 1, 15, 21, 21, 0],
     },
     SobolDimSpec {
         degree: 6,
-        poly_a: 19,
+        poly_a: 16,
         init_m: [1, 3, 1, 13, 27, 49, 0],
     },
     SobolDimSpec {
         degree: 6,
-        poly_a: 22,
+        poly_a: 19,
         init_m: [1, 1, 1, 15, 7, 5, 0],
     },
     SobolDimSpec {
         degree: 6,
-        poly_a: 25,
+        poly_a: 22,
         init_m: [1, 3, 1, 15, 13, 25, 0],
+    },
+    SobolDimSpec {
+        degree: 6,
+        poly_a: 25,
+        init_m: [1, 1, 5, 5, 19, 61, 0],
     },
     SobolDimSpec {
         degree: 7,
@@ -983,58 +983,58 @@ const SOBOL_DIM_SPECS: [SobolDimSpec; MAX_SOBOL_DIMENSIONS - 1] = [
     },
     SobolDimSpec {
         degree: 7,
-        poly_a: 8,
+        poly_a: 7,
         init_m: [1, 1, 3, 13, 7, 35, 63],
     },
     SobolDimSpec {
         degree: 7,
-        poly_a: 32,
+        poly_a: 8,
         init_m: [1, 3, 5, 9, 1, 25, 53],
     },
     SobolDimSpec {
         degree: 7,
-        poly_a: 7,
+        poly_a: 14,
         init_m: [1, 3, 1, 13, 9, 35, 107],
     },
     SobolDimSpec {
         degree: 7,
-        poly_a: 14,
+        poly_a: 19,
         init_m: [1, 3, 1, 5, 27, 61, 31],
     },
     SobolDimSpec {
         degree: 7,
-        poly_a: 19,
+        poly_a: 21,
         init_m: [1, 1, 5, 11, 19, 41, 61],
     },
     SobolDimSpec {
         degree: 7,
-        poly_a: 21,
+        poly_a: 28,
         init_m: [1, 3, 5, 3, 3, 13, 69],
     },
     SobolDimSpec {
         degree: 7,
-        poly_a: 28,
+        poly_a: 31,
         init_m: [1, 1, 7, 13, 1, 19, 1],
     },
     SobolDimSpec {
         degree: 7,
+        poly_a: 32,
+        init_m: [1, 3, 7, 5, 13, 19, 59],
+    },
+    SobolDimSpec {
+        degree: 7,
         poly_a: 37,
-        init_m: [1, 3, 7, 5, 13, 41, 59],
+        init_m: [1, 1, 3, 9, 25, 29, 41],
     },
     SobolDimSpec {
         degree: 7,
         poly_a: 41,
-        init_m: [1, 1, 3, 5, 23, 55, 19],
+        init_m: [1, 3, 5, 13, 23, 1, 55],
     },
     SobolDimSpec {
         degree: 7,
         poly_a: 42,
-        init_m: [1, 3, 3, 1, 17, 45, 79],
-    },
-    SobolDimSpec {
-        degree: 7,
-        poly_a: 50,
-        init_m: [1, 1, 1, 3, 21, 37, 121],
+        init_m: [1, 3, 7, 3, 13, 59, 17],
     },
 ];
 
@@ -1866,6 +1866,105 @@ mod tests {
             }),
             sample_sobol(4, &too_many)
         );
+    }
+
+    #[test]
+    #[allow(clippy::unreadable_literal)]
+    fn unscrambled_sobol_matches_scipy_joe_kuo_reference_in_all_32_dimensions() {
+        // SciPy 1.13.1 `qmc.Sobol(d=32, scramble=False, bits=32).random_base2(12)`
+        // (Joe & Kuo `new-joe-kuo-6.21201`), as integer coordinates `x * 2^32`.
+        const REFERENCE_ROWS: [(usize, [u32; MAX_SOBOL_DIMENSIONS]); 3] = [
+            (
+                1000,
+                [
+                    943718400, 415236096, 2227175424, 2906652672, 1203765248, 3896508416,
+                    197132288, 3862953984, 2151677952, 297795584, 364904448, 1094713344, 692060160,
+                    1648361472, 616562688, 1589641216, 3091202048, 1480589312, 4257218560,
+                    3116367872, 2243952640, 2361393152, 4081057792, 2319450112, 2503999488,
+                    3896508416, 171966464, 4206886912, 255852544, 1463812096, 633339904, 624951296,
+                ],
+            ),
+            (
+                2731,
+                [
+                    2146435072, 2433744896, 2159017984, 1341128704, 932184064, 2106589184,
+                    3513778176, 2817523712, 3975151616, 1785724928, 1026555904, 1949302784,
+                    1880096768, 254803968, 3647995904, 4216324096, 2005925888, 2949644288,
+                    2001731584, 1733296128, 1764753408, 663748608, 2758803456, 1013972992,
+                    1477443584, 2018508800, 2932867072, 1680867328, 1544552448, 1733296128,
+                    2779774976, 1250951168,
+                ],
+            ),
+            (
+                4095,
+                [
+                    1048576, 4042260480, 1435500544, 3872391168, 4038066176, 338690048, 4077912064,
+                    1678770176, 823132160, 1058013184, 2446327808, 1380974592, 1584398336,
+                    2232418304, 2366636032, 1789919232, 267386880, 2616197120, 3492806656,
+                    2238709760, 969932800, 3144679424, 2911895552, 1913651200, 787480576,
+                    2289041408, 1626341376, 122683392, 4012900352, 3673161728, 1552941056,
+                    376438784,
+                ],
+            ),
+        ];
+        // Per-dimension `sum((i + 1) * x_i)` over all 4096 reference rows.
+        const REFERENCE_CHECKSUMS: [u64; MAX_SOBOL_DIMENSIONS] = [
+            18016596458995712,
+            18023193528762368,
+            18016596458995712,
+            18018795482251264,
+            18018795482251264,
+            18018795482251264,
+            18018795482251264,
+            18016596458995712,
+            18016596458995712,
+            18016596458995712,
+            18020994505506816,
+            18016596458995712,
+            18018795482251264,
+            18016596458995712,
+            18016596458995712,
+            18020994505506816,
+            18018795482251264,
+            18020994505506816,
+            18018795482251264,
+            18023193528762368,
+            18020994505506816,
+            18018795482251264,
+            18016596458995712,
+            18016596458995712,
+            18018795482251264,
+            18020994505506816,
+            18020994505506816,
+            18016596458995712,
+            18023193528762368,
+            18020994505506816,
+            18016596458995712,
+            18018795482251264,
+        ];
+        const TWO_POW_32: f64 = 4_294_967_296.0;
+
+        let points = sample_sobol(4096, &[(0.0, 1.0); MAX_SOBOL_DIMENSIONS]).expect("sobol");
+        assert_eq!(4096, points.len());
+        let integer = |coordinate: f64| -> u64 {
+            let scaled = coordinate * TWO_POW_32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let value = scaled as u64;
+            assert_f64_bits_eq(scaled, value as f64);
+            value
+        };
+        for (row, expected) in REFERENCE_ROWS {
+            for (dim, (&coordinate, &want)) in points[row].iter().zip(&expected).enumerate() {
+                assert_eq!(u64::from(want), integer(coordinate), "row {row}, dim {dim}");
+            }
+        }
+        let mut checksums = [0_u64; MAX_SOBOL_DIMENSIONS];
+        for (weight, point) in (1_u64..).zip(&points) {
+            for (sum, &coordinate) in checksums.iter_mut().zip(point) {
+                *sum += weight * integer(coordinate);
+            }
+        }
+        assert_eq!(REFERENCE_CHECKSUMS, checksums);
     }
 
     #[test]
