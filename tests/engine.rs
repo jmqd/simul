@@ -963,6 +963,52 @@ fn all_sleeping_agents_still_check_halt_between_wakeups() {
     assert!(locked(&trace).is_empty());
 }
 
+#[derive(Clone, Debug)]
+struct SleepForever;
+
+impl Agent<()> for SleepForever {
+    fn on_tick(&mut self, ctx: &mut AgentContext<'_, ()>) {
+        ctx.sleep_for(simul::DiscreteTime::MAX - ctx.time());
+    }
+}
+
+#[test]
+fn never_halting_runs_end_once_no_agent_can_ever_act() {
+    use simul::RunOutcome;
+
+    for asleep_metric in [false, true] {
+        // Reactive consumers drain their queues (sparse past 64 agents), then
+        // nothing can happen again.
+        for consumers in [1, 70] {
+            let mut sim = Simulation::<()>::builder(Halt::Never)
+                .asleep_cycles_metric(asleep_metric)
+                .agents((0..consumers).map(|index| {
+                    periodic_consumer(format!("consumer-{index}"), 3)
+                        .initial_queue([Message::new(0, ()), Message::new(0, ())])
+                }))
+                .build_or_panic();
+            assert_eq!(RunOutcome::Halted, sim.run_until_yield(None));
+            assert_eq!(SimulationMode::Completed, sim.mode());
+            assert!(sim.time() < 10, "ended at tick {}", sim.time());
+            assert!(
+                sim.agents()
+                    .iter()
+                    .all(|agent| agent.state.queue.is_empty())
+            );
+        }
+
+        // An agent asleep until `u64::MAX` can never act either.
+        let mut sim = Simulation::<()>::builder(Halt::Never)
+            .asleep_cycles_metric(asleep_metric)
+            .agent(AgentInitializer::proactive("sleeper", SleepForever))
+            .build_or_panic();
+        sim.run();
+        assert_eq!(SimulationMode::Completed, sim.mode());
+        // Tick 0 puts it to sleep; idle tick 1 shows nothing can happen.
+        assert_eq!(2, sim.time());
+    }
+}
+
 #[test]
 fn callback_panic_fails_the_simulation_without_waking_later_agents() {
     #[derive(Clone, Debug)]

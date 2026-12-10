@@ -268,7 +268,10 @@ pub enum UnknownDestinationPolicy {
 pub enum Halt<M = ()> {
     /// Stop once the simulation time reaches this tick, without running it.
     AtTime(DiscreteTime),
-    /// Run until an agent sends a halt interrupt.
+    /// Run until an agent sends a halt interrupt, or until no agent can ever
+    /// act again: every agent is dead, reactive with an empty queue, or asleep
+    /// forever, and no delayed message is pending. Such a run ends with
+    /// [`RunOutcome::Halted`] at the first tick in which nothing can happen.
     Never,
     /// Stop when the predicate returns `true`.
     When(Arc<HaltPredicate<M>>),
@@ -796,7 +799,8 @@ impl QuietTicks {
 /// Returned by [`Simulation::run_until_yield`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RunOutcome {
-    /// The simulation's [`Halt`] condition held.
+    /// The simulation's [`Halt`] condition held, or under [`Halt::Never`] no
+    /// agent can ever act again.
     Halted,
     /// An agent sent [`AgentContext::send_halt_interrupt`] or triggered
     /// [`UnknownDestinationPolicy::Halt`].
@@ -1585,6 +1589,9 @@ impl<M> Simulation<M> {
         );
         let quiet_ticks =
             QuietTicks::new(&self.halt, self.enable_agent_asleep_cycles_metric, until);
+        // Only an unbounded `Halt::Never` run would otherwise spin forever
+        // once nothing can happen; `When` predicates may depend on time.
+        let ends_when_idle = matches!(self.halt, Halt::Never) && until.is_none();
 
         // The halt check comes first, so a run that both halts and reaches
         // `until` at one tick completes.
@@ -1633,8 +1640,15 @@ impl<M> Simulation<M> {
             // A tick without callbacks issued no commands, so state can change
             // again only when an agent becomes runnable or a delayed message
             // arrives.
-            if callbacks == 0 && quiet_ticks != QuietTicks::Observed {
-                self.skip_quiet_ticks(&mut scheduler, quiet_ticks);
+            if callbacks == 0 && (quiet_ticks != QuietTicks::Observed || ends_when_idle) {
+                let next_event = self.next_event(&scheduler);
+                // Tick `u64::MAX` can never run, so an event then is unreachable.
+                if ends_when_idle && next_event.is_none_or(|event| event == DiscreteTime::MAX) {
+                    break RunOutcome::Halted;
+                }
+                if let Some(target) = quiet_ticks.skip_to(next_event) {
+                    self.skip_quiet_ticks(&mut scheduler, target);
+                }
             }
         };
         scheduler.finish(self.time, &mut self.agents);
@@ -1652,23 +1666,26 @@ impl<M> Simulation<M> {
         outcome
     }
 
-    /// Jumps from a tick without callbacks to the next tick at which an agent
-    /// can act or a delayed message arrives, within the halt or pause time,
-    /// and delivers what arrives then. Kept out of line, since busy runs
-    /// never take it.
-    #[inline(never)]
-    fn skip_quiet_ticks(&mut self, scheduler: &mut Scheduler, quiet_ticks: QuietTicks) {
+    /// Returns the earliest tick at or after the current one at which an
+    /// agent can act or a delayed message arrives, or `None` if neither can
+    /// ever happen.
+    fn next_event(&self, scheduler: &Scheduler) -> Option<DiscreteTime> {
         let next_agent = match scheduler {
             Scheduler::Sparse(active) => active.next_event(self.time),
             Scheduler::Dense | Scheduler::DenseOnly => self.next_event_dense(self.time),
         };
         let next_arrival = (!self.in_flight.is_empty()).then_some(self.next_arrival);
-        let next_event = next_agent.into_iter().chain(next_arrival).min();
-        if let Some(target) = quiet_ticks.skip_to(next_event) {
-            self.time = self.time.max(target);
-            if self.next_arrival <= self.time {
-                self.deliver_due(self.time, scheduler.sparse_mut());
-            }
+        next_agent.into_iter().chain(next_arrival).min()
+    }
+
+    /// Jumps from a tick without callbacks to `target`, the next tick at which
+    /// anything happens within the halt or pause time, and delivers what
+    /// arrives then. Kept out of line, since busy runs never take it.
+    #[inline(never)]
+    fn skip_quiet_ticks(&mut self, scheduler: &mut Scheduler, target: DiscreteTime) {
+        self.time = self.time.max(target);
+        if self.next_arrival <= self.time {
+            self.deliver_due(self.time, scheduler.sparse_mut());
         }
     }
 
