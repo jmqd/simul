@@ -802,7 +802,7 @@ pub fn sample_latin_hypercube(
     let mut strata: Vec<usize> = (0..samples).collect();
     for (dimension, &(lower, upper)) in bounds.iter().enumerate() {
         let mut rng = deriver
-            .proposal_dimension_seed(token, u64::try_from(dimension).unwrap_or(u64::MAX))
+            .lhs_dimension_seed(token, u64::try_from(dimension).unwrap_or(u64::MAX))
             .rng();
         // Reset and Fisher-Yates shuffle strata for this dimension.
         for (index, slot) in strata.iter_mut().enumerate() {
@@ -1243,7 +1243,7 @@ pub fn sample_sobol_scrambled(
     let deriver = SeedDeriver::new(master_seed);
     let mut shifts = [0_u32; MAX_SOBOL_DIMENSIONS];
     for (slot, dimension) in shifts[..bounds.len()].iter_mut().zip(0_u64..) {
-        let mut rng = deriver.proposal_dimension_seed(0, dimension).rng();
+        let mut rng = deriver.sobol_shift_seed(dimension).rng();
         *slot = rand::Rng::next_u32(&mut rng);
     }
     Ok(generate_sobol_validated(samples, bounds, shifts))
@@ -1820,6 +1820,34 @@ mod tests {
                 );
             } else {
                 assert!(a.iter().all(|p| (p[dim] - lo).abs() == 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn doe_streams_do_not_alias_bounded_proposal_streams() {
+        let unit = [(0.0, 1.0); 8];
+        for seed in [0_u64, 7, 99] {
+            let seed = MasterSeed::from_u64(seed);
+            // A one-point LHS is a single jitter draw per dimension; it used to
+            // reuse the stream of `sample_bounded` point 1.
+            let lhs = sample_latin_hypercube(seed, 1, &unit).expect("lhs");
+            let bounded = sample_bounded(seed, 2, &unit).expect("bounded");
+            for (dim, (&a, &b)) in lhs[0].iter().zip(&bounded[1]).enumerate() {
+                assert_ne!(a.to_bits(), b.to_bits(), "LHS dim {dim} aliases a proposal");
+            }
+            // Scrambled Sobol point 0 is the digital shift itself; it used to be
+            // the first word of the `sample_bounded` point-0 stream.
+            let scrambled = sample_sobol_scrambled(seed, 1, &unit).expect("scrambled");
+            let deriver = SeedDeriver::new(seed);
+            for (dim, &shifted) in (0_u64..).zip(&scrambled[0]) {
+                let mut proposal = deriver.proposal_dimension_seed(0, dim).rng();
+                let aliased = f64::from(rand::Rng::next_u32(&mut proposal)) / 4_294_967_296.0;
+                assert_ne!(
+                    aliased.to_bits(),
+                    shifted.to_bits(),
+                    "shift dim {dim} aliases a proposal"
+                );
             }
         }
     }

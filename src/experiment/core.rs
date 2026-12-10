@@ -26,6 +26,10 @@ const EXECUTION_NOISE_NAMESPACE: &[u8] = b"simul/v1/execution-noise";
 const HOLDOUT_NAMESPACE: &[u8] = b"simul/v1/validation-holdout";
 /// Domain separator for per-agent simulation stream roots.
 const AGENT_NAMESPACE: &[u8] = b"simul/v1/agent";
+/// Domain separator for Latin Hypercube design streams.
+const DOE_LHS_NAMESPACE: &[u8] = b"simul/v1/doe-lhs";
+/// Domain separator for scrambled-Sobol digital-shift streams.
+const DOE_SOBOL_SHIFT_NAMESPACE: &[u8] = b"simul/v1/doe-sobol-shift";
 /// Each draw request in a tick reads its own window of `2^36` 32-bit words
 /// (256 GiB) of the agent's tick stream; the first `2^32` requests of a tick
 /// get disjoint windows.
@@ -346,6 +350,12 @@ const ACCEPTANCE_PREFIX: [u8; derivation_prefix_len(ACCEPTANCE_NAMESPACE, &[])] 
 /// Pre-encoded V1 derivation prefix for [`SeedDeriver::agent_streams`].
 const AGENT_PREFIX: [u8; derivation_prefix_len(AGENT_NAMESPACE, &[])] =
     derivation_prefix!(AGENT_NAMESPACE, &[]);
+/// Pre-encoded V1 derivation prefix for [`SeedDeriver::lhs_dimension_seed`].
+const DOE_LHS_PREFIX: [u8; derivation_prefix_len(DOE_LHS_NAMESPACE, &[])] =
+    derivation_prefix!(DOE_LHS_NAMESPACE, &[]);
+/// Pre-encoded V1 derivation prefix for [`SeedDeriver::sobol_shift_seed`].
+const DOE_SOBOL_SHIFT_PREFIX: [u8; derivation_prefix_len(DOE_SOBOL_SHIFT_NAMESPACE, &[])] =
+    derivation_prefix!(DOE_SOBOL_SHIFT_NAMESPACE, &[]);
 /// Pre-encoded V1 prefixes for each `(scope, TrialStream)` pair, indexed by
 /// [`TrialStream::cache_slot`].
 const TRIAL_PREFIXES: [&[u8]; 8] = [
@@ -813,23 +823,40 @@ impl SeedDeriver {
     /// Derives an independent proposal seed for a stable proposal token.
     #[must_use]
     pub fn proposal_seed(self, token: u64) -> DerivedSeed {
-        self.proposal_block_seed([token])
+        self.block_seed(&PROPOSAL_PREFIX, [token])
     }
 
     /// Derives an independent proposal seed for one stable vector dimension.
     #[must_use]
     pub fn proposal_dimension_seed(self, token: u64, dimension: u64) -> DerivedSeed {
-        self.proposal_block_seed([token, dimension])
+        self.block_seed(&PROPOSAL_PREFIX, [token, dimension])
     }
 
-    /// Hashes `PROPOSAL_PREFIX || fields` (little-endian) as a single keyed
-    /// `BLAKE3` block.
+    /// Derives the Latin Hypercube stream of one dimension of a `samples`-point
+    /// design.
+    #[must_use]
+    pub(crate) fn lhs_dimension_seed(self, samples: u64, dimension: u64) -> DerivedSeed {
+        self.block_seed(&DOE_LHS_PREFIX, [samples, dimension])
+    }
+
+    /// Derives the scrambled-Sobol digital-shift stream of one dimension.
+    #[must_use]
+    pub(crate) fn sobol_shift_seed(self, dimension: u64) -> DerivedSeed {
+        self.block_seed(&DOE_SOBOL_SHIFT_PREFIX, [dimension])
+    }
+
+    /// Hashes `prefix || fields` (little-endian) as a single keyed `BLAKE3`
+    /// block.
     #[inline]
-    fn proposal_block_seed<const FIELDS: usize>(self, fields: [u64; FIELDS]) -> DerivedSeed {
-        const { assert!(PROPOSAL_PREFIX.len() + 8 * FIELDS <= BLAKE3_BLOCK_LEN) };
+    fn block_seed<const PREFIX: usize, const FIELDS: usize>(
+        self,
+        prefix: &[u8; PREFIX],
+        fields: [u64; FIELDS],
+    ) -> DerivedSeed {
+        const { assert!(PREFIX + 8 * FIELDS <= BLAKE3_BLOCK_LEN) };
         let mut block = [0_u8; BLAKE3_BLOCK_LEN];
-        block[..PROPOSAL_PREFIX.len()].copy_from_slice(&PROPOSAL_PREFIX);
-        let mut len = PROPOSAL_PREFIX.len();
+        block[..PREFIX].copy_from_slice(prefix);
+        let mut len = PREFIX;
         for field in fields {
             block[len..len + 8].copy_from_slice(&field.to_le_bytes());
             len += 8;
@@ -3282,6 +3309,18 @@ mod tests {
                     ACCEPTANCE_NAMESPACE,
                     &[&3_u64.to_le_bytes(), &9_u64.to_le_bytes()]
                 )
+            );
+            assert_eq!(
+                deriver.lhs_dimension_seed(32, 7),
+                reference(
+                    master,
+                    DOE_LHS_NAMESPACE,
+                    &[&32_u64.to_le_bytes(), &7_u64.to_le_bytes()]
+                )
+            );
+            assert_eq!(
+                deriver.sobol_shift_seed(7),
+                reference(master, DOE_SOBOL_SHIFT_NAMESPACE, &[&7_u64.to_le_bytes()])
             );
             let ctx = context(master, 17, 23, 99);
             for (stream, stream_ns) in streams {
