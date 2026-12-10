@@ -1609,6 +1609,35 @@ fn cancellable_timers_prevent_delivery_including_next_tick_and_same_tick() {
 }
 
 #[test]
+fn same_tick_timer_cancellations_are_traced_for_every_delay() {
+    use simul::trace::TraceEventKind;
+
+    let mut sim = Simulation::builder(Halt::AtTime(10))
+        .trace(true)
+        .agent(
+            AgentInitializer::reactive("worker", TimeoutAgent::default())
+                .initial_queue([Message::new(0, "start_and_cancel_same_tick")]),
+        )
+        .build_or_panic();
+    sim.run();
+    let trace = sim
+        .take_trace()
+        .unwrap_or_else(|| panic!("tracing was enabled"));
+    let cancelled: Vec<simul::DiscreteTime> = trace
+        .events()
+        .iter()
+        .filter_map(|event| {
+            if let TraceEventKind::TimerCancelled { timer } = &event.kind {
+                Some(timer.arrival())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(vec![1, 5], cancelled);
+}
+
+#[test]
 fn cancelled_timer_does_not_defeat_quiet_tick_skipping_or_sparse_scheduling() {
     // Schedule a far-future timer (tick 1_000_000) and cancel it at tick 1 under
     // >64 agents (sparse mode) so the engine skips cleanly to tick 10_000_000.

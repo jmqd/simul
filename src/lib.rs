@@ -857,6 +857,16 @@ fn push_trace_consumed<M>(
     );
 }
 
+/// Returns the first agent in issue order that cancelled `timer` this tick,
+/// given cancellations stably sorted by timer.
+fn canceller_of(cancelled: &[(TimerId, AgentId)], timer: TimerId) -> Option<AgentId> {
+    let first = cancelled.partition_point(|&(id, _)| id < timer);
+    cancelled
+        .get(first)
+        .filter(|&&(id, _)| id == timer)
+        .map(|&(_, canceller)| canceller)
+}
+
 /// Appends an event to an active trace out of line so untraced ticks stay
 /// compact.
 #[cold]
@@ -1997,20 +2007,21 @@ impl<M> Simulation<M> {
                         if trace_active {
                             self.record_trace_sent(handle, &message, next_time);
                         }
-                        if !cancelled_next_tick.contains(&timer) {
-                            if let Some(destination) = message.destination {
-                                self.deliver(
-                                    destination,
-                                    message,
-                                    schedule.as_deref_mut(),
-                                    next_time,
-                                    trace_active,
-                                );
-                            } else if let Some(reason) =
-                                self.handle_unknown_destination(handle, time)
-                            {
-                                interrupt.get_or_insert(reason);
+                        if let Some(canceller) = canceller_of(&cancelled_next_tick, timer) {
+                            if trace_active {
+                                let kind = TraceEventKind::TimerCancelled { timer };
+                                self.record_trace(canceller, kind);
                             }
+                        } else if let Some(destination) = message.destination {
+                            self.deliver(
+                                destination,
+                                message,
+                                schedule.as_deref_mut(),
+                                next_time,
+                                trace_active,
+                            );
+                        } else if let Some(reason) = self.handle_unknown_destination(handle, time) {
+                            interrupt.get_or_insert(reason);
                         }
                     } else if let Some(reason) =
                         self.hold_delayed(handle, timer, message, next_time)
@@ -2140,14 +2151,15 @@ impl<M> Simulation<M> {
     }
 
     /// Removes timers due at or before `next_time` that were cancelled during
-    /// this tick, and returns any `delay == 1` cancellations to suppress during
-    /// command draining.
+    /// this tick, and returns the cancellations due at `next_time`, with their
+    /// cancelling agents, sorted by timer. `delay == 1` sends of this tick are
+    /// not yet in flight, so command draining suppresses and traces them.
     #[inline(never)]
     fn cancel_due_timers(
         &mut self,
         specials: &[(usize, SpecialCommand<M>)],
         next_time: DiscreteTime,
-    ) -> Vec<TimerId> {
+    ) -> Vec<(TimerId, AgentId)> {
         let mut cancelled_next_tick = Vec::new();
         for (_, command) in specials {
             if let SpecialCommand::CancelTimer { sender, timer } = *command {
@@ -2156,11 +2168,13 @@ impl<M> Simulation<M> {
                         self.record_trace(sender, TraceEventKind::TimerCancelled { timer });
                     }
                     if timer.arrival == next_time {
-                        cancelled_next_tick.push(timer);
+                        cancelled_next_tick.push((timer, sender));
                     }
                 }
             }
         }
+        // Stable sort: the first cancellation in issue order is traced.
+        cancelled_next_tick.sort_by_key(|&(timer, _)| timer);
         cancelled_next_tick
     }
 
