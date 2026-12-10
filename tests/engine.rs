@@ -1888,6 +1888,26 @@ fn structured_trace_records_events_exports_jsonl_and_perfetto_without_perturbing
     assert!(windowed.trace().is_none());
 }
 
+#[test]
+fn forensic_replay_reports_only_the_window_of_an_already_traced_run() {
+    use simul::trace::{ReplayWindow, forensic_replay};
+
+    let mut sim = Simulation::<()>::builder(Halt::AtTime(40))
+        .trace(true)
+        .agents([
+            periodic_producer("producer", 2, "consumer"),
+            periodic_consumer("consumer", 2),
+        ])
+        .build_or_panic();
+    sim.run_until(10);
+    assert!(sim.trace().is_some_and(|trace| !trace.is_empty()));
+
+    let report = forensic_replay(sim, ReplayWindow::before(30, 5));
+    assert_eq!(25, report.trace_started_at);
+    assert!(!report.trace.is_empty());
+    assert!(report.trace.events().iter().all(|event| event.time >= 25));
+}
+
 #[derive(Clone, Debug)]
 struct DecisionAgent {
     mode_gain: f64,

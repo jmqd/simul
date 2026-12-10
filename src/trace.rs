@@ -740,7 +740,9 @@ fn forensic_replay_traced<M>(
     window: ReplayWindow,
     enable: fn(&mut Simulation<M>),
 ) -> ForensicReport<M> {
-    simulation.disable_trace();
+    // Discard any recorder, so the report holds only events from the window
+    // and the payload setting `enable` chooses.
+    drop(simulation.take_trace());
     if window.start > simulation.time() {
         simulation.run_until(window.start);
     }
