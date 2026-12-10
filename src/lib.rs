@@ -823,6 +823,15 @@ enum TickStop {
     Yielded(AgentId, String),
 }
 
+/// Whether a run pauses at [`AgentContext::yield_control`] requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Yields {
+    /// Stop the run at the first yield, as [`Simulation::run_until_yield`] does.
+    Pause,
+    /// Discard yields, as [`Simulation::run`] and [`Simulation::run_until`] do.
+    Ignore,
+}
+
 /// Records a consumed message to an active trace out of line.
 #[cold]
 #[inline(never)]
@@ -1363,6 +1372,9 @@ impl<M> Simulation<M> {
     /// Runs the simulation until its halt condition holds or an agent sends a
     /// halt interrupt.
     ///
+    /// [`AgentContext::yield_control`] requests do not stop this run; use
+    /// [`Self::run_until_yield`] to pause at them.
+    ///
     /// # Panics
     ///
     /// Panics if the simulation is [`SimulationMode::Failed`], before invoking
@@ -1370,7 +1382,7 @@ impl<M> Simulation<M> {
     /// agent callback or the halt check panics. Any panic during the run
     /// leaves the simulation [`SimulationMode::Failed`].
     pub fn run(&mut self) {
-        let _ = self.run_guarded(None);
+        let _ = self.run_guarded(None, Yields::Ignore);
     }
 
     /// Runs like [`Self::run`], but pauses once the simulation time reaches
@@ -1433,7 +1445,7 @@ impl<M> Simulation<M> {
     ///
     /// As [`Self::run`].
     pub fn run_until(&mut self, time: DiscreteTime) {
-        let _ = self.run_guarded(Some(time));
+        let _ = self.run_guarded(Some(time), Yields::Ignore);
     }
 
     /// Runs ticks until the simulation halts, hits an interrupt, reaches
@@ -1450,17 +1462,20 @@ impl<M> Simulation<M> {
     ///
     /// As [`Self::run`].
     pub fn run_until_yield(&mut self, max_time: Option<DiscreteTime>) -> RunOutcome {
-        self.run_guarded(max_time)
+        self.run_guarded(max_time, Yields::Pause)
     }
 
-    /// Runs ticks until halted, interrupted, paused at `until`, or yielded by
-    /// an agent, marking the simulation failed if anything panics.
-    fn run_guarded(&mut self, until: Option<DiscreteTime>) -> RunOutcome {
+    /// Runs ticks until halted, interrupted, paused at `until`, or (with
+    /// [`Yields::Pause`]) yielded by an agent, marking the simulation failed
+    /// if anything panics.
+    fn run_guarded(&mut self, until: Option<DiscreteTime>, yields: Yields) -> RunOutcome {
         assert!(
             self.mode != SimulationMode::Failed,
             "a simulation that panicked mid-tick cannot run again"
         );
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_ticks(until))) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_ticks(until, yields)
+        })) {
             Ok(outcome) => outcome,
             Err(payload) => {
                 self.mode = SimulationMode::Failed;
@@ -1542,9 +1557,9 @@ impl<M> Simulation<M> {
         }
     }
 
-    /// Executes ticks until the halt condition, an interrupt, or a yield stops
-    /// the run, or until the time reaches `until`.
-    fn run_ticks(&mut self, until: Option<DiscreteTime>) -> RunOutcome {
+    /// Executes ticks until the halt condition, an interrupt, or a yield (with
+    /// [`Yields::Pause`]) stops the run, or until the time reaches `until`.
+    fn run_ticks(&mut self, until: Option<DiscreteTime>, yields: Yields) -> RunOutcome {
         self.mode = SimulationMode::Running;
         self.halt_reason = None;
         self.yield_point = None;
@@ -1601,10 +1616,13 @@ impl<M> Simulation<M> {
 
             self.time = next_time;
             if let Some(stop) = stop {
-                break match *stop {
-                    TickStop::Interrupted(reason) => RunOutcome::Interrupted(reason),
-                    TickStop::Yielded(agent, tag) => RunOutcome::Yielded { agent, tag },
-                };
+                match *stop {
+                    TickStop::Interrupted(reason) => break RunOutcome::Interrupted(reason),
+                    TickStop::Yielded(agent, tag) if yields == Yields::Pause => {
+                        break RunOutcome::Yielded { agent, tag };
+                    }
+                    TickStop::Yielded(..) => {}
+                }
             }
             scheduler.after_tick(
                 callbacks,

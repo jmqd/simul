@@ -1943,3 +1943,44 @@ fn halt_interrupt_takes_precedence_over_yield_control_in_same_tick() {
     assert_eq!(Some("fatal"), sim.halt_reason());
     assert_eq!(None, sim.yield_tag());
 }
+
+#[test]
+fn run_and_rollouts_continue_past_yield_points_to_the_halt() {
+    use simul::RunOutcome;
+    use simul::experiment::MasterSeed;
+
+    let build = || {
+        Simulation::<()>::builder(Halt::AtTime(20))
+            .seed(MasterSeed::from_u64(11))
+            .agent(AgentInitializer::proactive(
+                "actor",
+                DecisionAgent {
+                    mode_gain: 1.0,
+                    total_reward: 0.0,
+                    decision_ticks: vec![5, 10],
+                },
+            ))
+            .build_or_panic()
+    };
+    let mut straight = build();
+    straight.run();
+    assert_eq!(SimulationMode::Completed, straight.mode());
+    assert_eq!(20, straight.time());
+
+    let mut trunk = build();
+    assert!(matches!(
+        trunk.run_until_yield(None),
+        RunOutcome::Yielded { .. }
+    ));
+    assert_eq!(6, trunk.time());
+    let branches = trunk.rollout_branches(
+        &[1.0_f64, 4.0_f64],
+        |branch, &gain| set_gain(branch, gain),
+        |branch| (branch.time(), total_reward(branch)),
+    );
+    // Both branches pass the yield at tick 10 and run the 14 remaining ticks.
+    assert_eq!(20, branches[0].0);
+    assert_eq!(20, branches[1].0);
+    assert_eq!(total_reward(&straight).to_bits(), branches[0].1.to_bits());
+    assert!((branches[1].1 - branches[0].1 - 42.0).abs() < 1e-9);
+}
