@@ -946,6 +946,59 @@ pub struct ReplayKey {
 }
 
 impl ReplayKey {
+    /// Creates a [`SeedProtocolVersion::V1`] replay key from its retained parts.
+    ///
+    /// To replay a trial in another process, persist
+    /// [`master_seed().bytes()`](MasterSeed::bytes), the trial's
+    /// [`CandidateId`] and [`ReplicationId`] values, and
+    /// [`common_random_group`](Self::common_random_group); `MasterSeed`'s
+    /// `Debug` output is redacted and cannot be used. A key rebuilt from those
+    /// parts equals the original, so [`TrialContext::from_replay_key`]
+    /// recreates every named stream bit for bit.
+    ///
+    /// ```
+    /// use simul::experiment::{
+    ///     CandidateId, FixedReplications, MasterSeed, ReplayKey, ReplicationId, TrialContext,
+    ///     TrialId, TrialStream, run_serial,
+    /// };
+    /// use std::convert::Infallible;
+    ///
+    /// let records = run_serial(
+    ///     MasterSeed::from_u64(7),
+    ///     FixedReplications::new(2, 3).trials(CandidateId::new(1), ()),
+    ///     |_, ctx| {
+    ///         let draw = ctx.independent_rng(TrialStream::TrialNoise, "eps").next_u64();
+    ///         Ok::<_, Infallible>(draw)
+    ///     },
+    /// )?;
+    /// let original = records[1].replay;
+    ///
+    /// let seed = original.master_seed().bytes();
+    /// let candidate = original.trial().candidate().value();
+    /// let replication = original.trial().replication().value();
+    /// let group = original.common_random_group();
+    ///
+    /// let rebuilt = ReplayKey::new(
+    ///     MasterSeed::new(seed),
+    ///     TrialId::new(CandidateId::new(candidate), ReplicationId::new(replication)),
+    ///     group,
+    /// );
+    /// assert_eq!(original, rebuilt);
+    /// let context = TrialContext::from_replay_key(rebuilt);
+    /// let replayed = context.independent_rng(TrialStream::TrialNoise, "eps").next_u64();
+    /// assert_eq!(Ok(replayed), records[1].result);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub const fn new(master_seed: MasterSeed, trial: TrialId, common_random_group: u64) -> Self {
+        Self {
+            version: SeedProtocolVersion::V1,
+            master_seed,
+            trial,
+            common_random_group,
+        }
+    }
+
     /// Returns the protocol version.
     #[must_use]
     pub const fn version(self) -> SeedProtocolVersion {
@@ -982,12 +1035,7 @@ impl TrialContext {
     /// Creates the context for a scheduled trial.
     const fn new(master_seed: MasterSeed, key: TrialId, common_random_group: u64) -> Self {
         Self {
-            replay: ReplayKey {
-                version: SeedProtocolVersion::V1,
-                master_seed,
-                trial: key,
-                common_random_group,
-            },
+            replay: ReplayKey::new(master_seed, key, common_random_group),
         }
     }
 
