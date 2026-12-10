@@ -1,12 +1,12 @@
-//! `simul` is a discrete-event simulation library for running high-level
-//! simulations of real-world problems and for running simulated experiments.
+//! `simul` is a Rust library for discrete-event simulations of real-world
+//! problems and for deterministic, seeded experiments.
 //!
-//! `simul` is a *discrete-event simulator* using *incremental time
-//! progression*, with a FIFO message queue per agent for interactions between
-//! agents. It also supports deterministic typed experiments and seeded searches
-//! over caller-defined candidate spaces.
+//! In a simulation, agents send each other messages, and each agent reads its
+//! messages from its own FIFO queue. Time advances in integer ticks, and the
+//! engine can skip ticks in which no agent acts. The `experiment` module runs
+//! typed, seeded trials and searches over candidate spaces that you define.
 //!
-//! Use-cases:
+//! Use cases:
 //! - [Discrete-event simulation](https://en.wikipedia.org/wiki/Discrete-event_simulation)
 //! - [Complex adaptive systems](https://authors.library.caltech.edu/60491/1/MGM%20113.pdf)
 //! - [Simulated annealing](https://en.wikipedia.org/wiki/Simulated_annealing)

@@ -2,7 +2,7 @@
 use simul::agent::{periodic_consumer, periodic_producer};
 use simul::{Halt, Simulation, SimulationError};
 
-/// Example of a minimal, simple Simulation that can be executed.
+/// A minimal simulation: a producer that outpaces its consumer.
 fn main() -> Result<(), SimulationError> {
     // Runs a simulation with a producer that produces work at every tick of
     // discrete time (period=1), and a consumer that cannot keep up (can only
@@ -15,17 +15,17 @@ fn main() -> Result<(), SimulationError> {
         // We pass in two agents:
         //   `producer`: produces a message to the consumer every tick
         //   `consumer`: consumes w/ no side effects every second tick
-        // Agents are powerful, and you can pass-in custom implementations here.
+        // Your own agent types go here too; see Custom agents in the README.
         .agents([
             periodic_producer("producer", 1, "consumer"),
             periodic_consumer("consumer", 2),
         ])
         .build()?;
 
-    // For massive simulations, you might block on this line for a long time.
+    // `run` returns once the halt condition holds.
     simulation.run();
 
-    // Post-simulation, you can do analytics on the stored metrics, data, etc.
+    // After the run, each agent keeps its state and message counts.
     simulation
         .agents()
         .iter()
