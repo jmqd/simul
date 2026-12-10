@@ -138,13 +138,16 @@ impl PyTrialRng {
 }
 
 /// Action buffered by a Python agent callback and replayed onto `AgentContext`.
+///
+/// Arguments are validated when buffered so that replaying them cannot panic
+/// inside the engine.
 enum PendingAction {
     SendByName(String, PyPayload),
-    SendTo(u32, PyPayload),
+    SendTo(AgentId, PyPayload),
     SendAfter {
         local_id: u64,
         delay: u64,
-        target: u32,
+        target: AgentId,
         payload: PyPayload,
     },
     CancelTimer(u64),
@@ -152,6 +155,20 @@ enum PendingAction {
     SetInProgress,
     YieldControl(String),
     HaltInterrupt(String),
+}
+
+/// Converts a Python agent ID into an [`AgentId`].
+///
+/// # Errors
+///
+/// Returns `ValueError` for `2**32 - 1`, which no agent can have.
+fn target_agent_id(target_id: u32) -> PyResult<AgentId> {
+    if target_id == u32::MAX {
+        return Err(PyValueError::new_err(
+            "target_id must be less than 2**32 - 1",
+        ));
+    }
+    Ok(AgentId::new(target_id))
 }
 
 /// Read-only view of an incoming message passed to Python `on_message`.
@@ -242,7 +259,11 @@ impl PyAgentContext {
     /// Queues a message to `target` (by agent name) for end-of-tick delivery.
     fn send(&mut self, target: &str, payload: &Bound<'_, PyAny>) {
         let py_payload = PyPayload::from_py(payload);
-        if let Some(&target_id) = self.peer_ids.get(target) {
+        let resolved = self
+            .peer_ids
+            .get(target)
+            .and_then(|&target_id| target_agent_id(target_id).ok());
+        if let Some(target_id) = resolved {
             self.actions
                 .push(PendingAction::SendTo(target_id, py_payload));
         } else {
@@ -252,15 +273,24 @@ impl PyAgentContext {
     }
 
     /// Queues a message to `target_id` for end-of-tick delivery.
-    fn send_to(&mut self, target_id: u32, payload: &Bound<'_, PyAny>) {
-        self.actions.push(PendingAction::SendTo(
-            target_id,
-            PyPayload::from_py(payload),
-        ));
+    ///
+    /// # Errors
+    ///
+    /// Returns `ValueError` if `target_id` is `2**32 - 1`.
+    fn send_to(&mut self, target_id: u32, payload: &Bound<'_, PyAny>) -> PyResult<()> {
+        let target = target_agent_id(target_id)?;
+        self.actions
+            .push(PendingAction::SendTo(target, PyPayload::from_py(payload)));
+        Ok(())
     }
 
     /// Schedules a delayed message arriving at `time + delay`, returning a
     /// timer handle that can be passed to `cancel_timer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ValueError` if `delay` is zero, `time + delay` exceeds
+    /// `2**64 - 1`, or `target_id` is `2**32 - 1`.
     fn send_after(
         &mut self,
         delay: u64,
@@ -270,12 +300,18 @@ impl PyAgentContext {
         if delay == 0 {
             return Err(PyValueError::new_err("delay must be positive"));
         }
+        if self.time.checked_add(delay).is_none() {
+            return Err(PyValueError::new_err(
+                "delay is too large: time + delay exceeds 2**64 - 1",
+            ));
+        }
+        let target = target_agent_id(target_id)?;
         let local_id = self.next_local_timer;
         self.next_local_timer += 1;
         self.actions.push(PendingAction::SendAfter {
             local_id,
             delay,
-            target: target_id,
+            target,
             payload: PyPayload::from_py(payload),
         });
         Ok(local_id)
@@ -287,8 +323,18 @@ impl PyAgentContext {
     }
 
     /// Puts the agent to sleep for `ticks` ticks.
-    fn sleep_for(&mut self, ticks: u64) {
+    ///
+    /// # Errors
+    ///
+    /// Returns `ValueError` if `time + ticks` exceeds `2**64 - 1`.
+    fn sleep_for(&mut self, ticks: u64) -> PyResult<()> {
+        if self.time.checked_add(ticks).is_none() {
+            return Err(PyValueError::new_err(
+                "ticks is too large: time + ticks exceeds 2**64 - 1",
+            ));
+        }
         self.actions.push(PendingAction::SleepFor(ticks));
+        Ok(())
     }
 
     /// Keeps the current message at the front of the inbox for the next visit.
@@ -317,6 +363,9 @@ fn py_refcnt<T>(_py: Python<'_>, obj: &Py<T>) -> isize {
     unsafe { pyo3::ffi::Py_REFCNT(obj.as_ptr()) }
 }
 
+/// Smallest `timer_map` size at which fired timers are pruned.
+const TIMER_PRUNE_MIN: usize = 64;
+
 /// Wrapper implementing `simul::agent::Agent<PyPayload>` around any Python
 /// object providing `on_message(ctx, msg)` and/or `on_tick(ctx)`.
 struct PyCustomAgent {
@@ -328,8 +377,14 @@ struct PyCustomAgent {
     cached_streams: Option<(u64, AgentStreams)>,
     last_rng_tick: Option<u64>,
     calls_this_tick: u64,
+    /// Python timer handles mapped to engine timers; may still hold timers
+    /// that already arrived until the next prune.
     timer_map: FxHashMap<u64, TimerId>,
+    /// `timer_map` length that triggers the next prune of arrived timers.
+    timer_prune_at: usize,
     next_local_timer: u64,
+    /// Receives callback exceptions, and on a clone the `copy.deepcopy`
+    /// failure that left `obj` shared with the original.
     error_slot: Arc<Mutex<Option<PyErr>>>,
     reusable_ctx: Option<Py<PyAgentContext>>,
     reusable_msg: Option<Py<PyMessage>>,
@@ -348,8 +403,11 @@ impl fmt::Debug for PyCustomAgent {
 static PY_DEEPCOPY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 impl Clone for PyCustomAgent {
+    /// Deep-copies the Python object. `Clone` cannot fail, so a `deepcopy`
+    /// error is stored in the clone's fresh error slot, for
+    /// `PySimulation::clone_snapshot` to raise, and the object is shared.
     fn clone(&self) -> Self {
-        let (cloned_obj, cloned_py_name) = Python::attach(|py| {
+        let (cloned_obj, cloned_py_name, deepcopy_err) = Python::attach(|py| {
             let deepcopy = PY_DEEPCOPY
                 .get_or_try_init(py, || {
                     py.import(pyo3::intern!(py, "copy"))?
@@ -357,12 +415,12 @@ impl Clone for PyCustomAgent {
                         .map(Bound::unbind)
                 })
                 .and_then(|f| f.bind(py).call1((self.obj.bind(py),)));
-            let obj = match deepcopy {
-                Ok(val) => val.unbind(),
-                Err(_) => self.obj.clone_ref(py),
+            let (obj, err) = match deepcopy {
+                Ok(val) => (val.unbind(), None),
+                Err(err) => (self.obj.clone_ref(py), Some(err)),
             };
             let py_name = self.py_name.as_ref().map(|s| s.clone_ref(py));
-            (obj, py_name)
+            (obj, py_name, err)
         });
         Self {
             obj: cloned_obj,
@@ -374,8 +432,9 @@ impl Clone for PyCustomAgent {
             last_rng_tick: self.last_rng_tick,
             calls_this_tick: self.calls_this_tick,
             timer_map: self.timer_map.clone(),
+            timer_prune_at: self.timer_prune_at,
             next_local_timer: self.next_local_timer,
-            error_slot: Arc::new(Mutex::new(None)),
+            error_slot: Arc::new(Mutex::new(deepcopy_err)),
             reusable_ctx: None,
             reusable_msg: None,
             reusable_tick_args: None,
@@ -396,16 +455,22 @@ impl PyCustomAgent {
         for action in actions.drain(..) {
             match action {
                 PendingAction::SendByName(target, payload) => ctx.send(&target, payload),
-                PendingAction::SendTo(target, payload) => {
-                    ctx.send_to(AgentId::new(target), payload);
-                }
+                PendingAction::SendTo(target, payload) => ctx.send_to(target, payload),
                 PendingAction::SendAfter {
                     local_id,
                     delay,
                     target,
                     payload,
                 } => {
-                    let timer = ctx.send_after(delay, AgentId::new(target), payload);
+                    let timer = ctx.send_after(delay, target, payload);
+                    if self.timer_map.len() >= self.timer_prune_at {
+                        // A timer that arrived at or before `now` was already
+                        // delivered, so cancelling it is a no-op either way.
+                        let now = ctx.time();
+                        self.timer_map.retain(|_, timer| timer.arrival() > now);
+                        self.timer_prune_at =
+                            self.timer_map.len().saturating_mul(2).max(TIMER_PRUNE_MIN);
+                    }
                     self.timer_map.insert(local_id, timer);
                 }
                 PendingAction::CancelTimer(local_id) => {
@@ -772,6 +837,7 @@ fn build_agent_initializer(
                 last_rng_tick: None,
                 calls_this_tick: 0,
                 timer_map: FxHashMap::default(),
+                timer_prune_at: TIMER_PRUNE_MIN,
                 next_local_timer: 1,
                 error_slot: Arc::clone(error_slot),
                 reusable_ctx: None,
@@ -1004,6 +1070,11 @@ impl PySimulation {
     }
 
     /// Deep-clones the simulation snapshot for independent counterfactual branching.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `copy.deepcopy` error of any custom agent object that
+    /// cannot be deep-copied, rather than a branch sharing it with this one.
     fn clone_snapshot(&mut self) -> PyResult<Self> {
         let mut cloned = self.ensure_built()?.clone();
         // Attach fresh error and seed slots so branches evolve independently.
@@ -1015,6 +1086,14 @@ impl PySimulation {
                 .and_then(|idx| cloned.agent_mut(AgentId::new(idx)))
                 .and_then(|a| a.downcast_mut::<PyCustomAgent>());
             if let Some(custom) = custom {
+                let deepcopy_err = custom
+                    .error_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                if let Some(err) = deepcopy_err {
+                    return Err(err);
+                }
                 custom.error_slot = Arc::clone(&fresh_error_slot);
                 custom.seed_slot = Arc::clone(&fresh_seed_slot);
             }

@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 
 import simul
@@ -28,6 +29,67 @@ class DecisionAgent:
 class FailingAgent:
     def on_tick(self, ctx):
         raise ValueError("boom from python")
+
+
+class LockHoldingAgent:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ticks = 0
+
+    def on_tick(self, ctx):
+        self.ticks += 1
+
+
+class InvalidArgsAgent:
+    def __init__(self):
+        self.errors = {}
+
+    def on_tick(self, ctx):
+        if ctx.time != 1:
+            return
+        calls = {
+            "send_to": lambda: ctx.send_to(2**32 - 1, "x"),
+            "send_after_target": lambda: ctx.send_after(1, 2**32 - 1, "x"),
+            "send_after_delay": lambda: ctx.send_after(2**64 - 1, ctx.id, "x"),
+            "sleep_for": lambda: ctx.sleep_for(2**64 - 1),
+        }
+        for name, call in calls.items():
+            try:
+                call()
+            except ValueError as err:
+                self.errors[name] = str(err)
+
+
+class TimerChurnAgent:
+    """Schedules many short timers so stale handles get pruned, while one
+    long timer must stay cancellable across prunes."""
+
+    def __init__(self):
+        self.first = None
+        self.long = None
+
+    def on_tick(self, ctx):
+        sink = ctx.agent_id("sink")
+        if ctx.time == 0:
+            self.first = ctx.send_after(1, sink, "first")
+            self.long = ctx.send_after(50, sink, "long")
+        for _ in range(100):
+            ctx.send_after(1, sink, "churn")
+        if ctx.time == 10:
+            ctx.cancel_timer(self.first)  # already delivered: a no-op
+            ctx.cancel_timer(self.long)
+
+
+class SinkAgent:
+    def __init__(self):
+        self.received = []
+        self.churn = 0
+
+    def on_message(self, ctx, msg):
+        if msg.payload == "churn":
+            self.churn += 1
+        else:
+            self.received.append(msg.payload)
 
 
 class TestSimulBindings(unittest.TestCase):
@@ -95,6 +157,41 @@ class TestSimulBindings(unittest.TestCase):
         sim.add_agent("bad", FailingAgent(), proactive=True)
         with self.assertRaisesRegex(ValueError, "boom from python"):
             sim.run()
+
+    def test_clone_snapshot_raises_when_agent_cannot_be_deep_copied(self):
+        sim = simul.Simulation(halt_time=5)
+        agent = LockHoldingAgent()
+        sim.add_agent("locked", agent, proactive=True)
+        sim.run_until(2)
+        with self.assertRaises(TypeError):
+            sim.clone_snapshot()
+        with self.assertRaises(TypeError):
+            sim.forensic_trace_perfetto(0)
+        # The trunk keeps its own agent object and keeps running.
+        ticks_before = agent.ticks
+        self.assertEqual(sim.run().kind, "halted")
+        self.assertIs(sim.agent("locked"), agent)
+        self.assertGreater(agent.ticks, ticks_before)
+
+    def test_invalid_context_arguments_raise_value_error(self):
+        sim = simul.Simulation(halt_time=3)
+        sim.add_agent("bad", InvalidArgsAgent(), proactive=True)
+        sim.run()
+        self.assertEqual(sim.mode, "completed")
+        errors = sim.agent("bad").errors
+        self.assertIn("target_id", errors["send_to"])
+        self.assertIn("target_id", errors["send_after_target"])
+        self.assertIn("delay", errors["send_after_delay"])
+        self.assertIn("ticks", errors["sleep_for"])
+
+    def test_timer_cancel_survives_pruning_of_fired_timers(self):
+        sim = simul.Simulation(halt_time=60)
+        sim.add_agent("churn", TimerChurnAgent(), proactive=True)
+        sim.add_agent("sink", SinkAgent(), drain_all=True)
+        sim.run()
+        sink = sim.agent("sink")
+        self.assertEqual(sink.received, ["first"])
+        self.assertGreater(sink.churn, 1000)
 
     def test_quantiles_cvar_paired_crn_and_bernoulli(self):
         q = simul.QuantileSummary.from_values([10.0, 20.0, 30.0, 40.0, 100.0])
