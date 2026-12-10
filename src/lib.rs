@@ -271,7 +271,7 @@ pub enum Halt<M = ()> {
     /// Run until an agent sends a halt interrupt, or until no agent can ever
     /// act again: every agent is dead, reactive with an empty queue, or asleep
     /// forever, and no delayed message is pending. Such a run ends with
-    /// [`RunOutcome::Halted`] at the first tick in which nothing can happen.
+    /// [`RunOutcome::Halted`] after the first tick in which no agent acts.
     Never,
     /// Stop when the predicate returns `true`.
     When(Arc<HaltPredicate<M>>),
