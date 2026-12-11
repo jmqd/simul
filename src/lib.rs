@@ -121,6 +121,7 @@ use trace::{SimulationTrace, TraceEventKind, TraceRecorder, debug_format_payload
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -759,38 +760,61 @@ impl Scheduler {
     }
 }
 
-/// Whether a run may jump over ticks in which no agent can act.
+/// What a run does after a tick in which no agent ran a callback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum QuietTicks {
-    /// Every tick is observed, by a `Halt::When` predicate or the asleep
-    /// metric, so none may be skipped.
-    Observed,
-    /// Quiet ticks may be skipped, but not past the halt or pause time.
-    SkipUpTo(DiscreteTime),
-    /// Quiet ticks may be skipped with no halt or pause time to stop at.
-    SkipUnbounded,
+struct QuietTicks {
+    /// Latest tick a run may jump to over quiet ticks (its halt or pause
+    /// time), or `None` when a `Halt::When` predicate or the asleep metric
+    /// observes every tick, so none may be skipped.
+    skip_up_to: Option<DiscreteTime>,
+    /// Whether the run ends once nothing can ever happen again. Only
+    /// `Halt::Never` runs do: `When` predicates may depend on time.
+    ends_when_idle: bool,
+}
+
+/// The step a run takes after a quiet tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AfterQuietTick {
+    /// Nothing can ever happen again, so the run ends.
+    Halt,
+    /// Jump to this tick: the next at which anything happens, or the bound.
+    JumpTo(DiscreteTime),
+    /// Run the next tick, since every tick is observed.
+    Step,
 }
 
 impl QuietTicks {
     /// Decides for a run that halts by `halt` and pauses at `until`.
     fn new<M>(halt: &Halt<M>, asleep_cycles_metric: bool, until: Option<DiscreteTime>) -> Self {
-        match (halt, asleep_cycles_metric) {
-            (Halt::When(_), _) | (_, true) => Self::Observed,
-            (Halt::AtTime(time), false) => {
-                Self::SkipUpTo(until.map_or(*time, |until| until.min(*time)))
-            }
-            (Halt::Never, false) => until.map_or(Self::SkipUnbounded, Self::SkipUpTo),
+        let pause_at = until.unwrap_or(DiscreteTime::MAX);
+        let skip_up_to = match (halt, asleep_cycles_metric) {
+            (Halt::When(_), _) | (_, true) => None,
+            (Halt::AtTime(time), false) => Some(pause_at.min(*time)),
+            (Halt::Never, false) => Some(pause_at),
+        };
+
+        Self {
+            skip_up_to,
+            ends_when_idle: matches!(halt, Halt::Never),
         }
     }
 
-    /// Returns the tick to jump to after a quiet tick, given the next tick at
-    /// which anything happens, or `None` to step one tick as usual.
-    fn skip_to(self, next_event: Option<DiscreteTime>) -> Option<DiscreteTime> {
-        match self {
-            Self::Observed => None,
-            Self::SkipUpTo(bound) => Some(next_event.map_or(bound, |event| event.min(bound))),
-            Self::SkipUnbounded => next_event,
+    /// Whether the step after a quiet tick depends on when the next event is.
+    const fn needs_next_event(self) -> bool {
+        self.skip_up_to.is_some() || self.ends_when_idle
+    }
+
+    /// Decides the step after a quiet tick, given the next tick at which
+    /// anything happens.
+    fn after(self, next_event: Option<DiscreteTime>) -> AfterQuietTick {
+        // Tick `u64::MAX` can never run, so an event then is unreachable.
+        if self.ends_when_idle && next_event.is_none_or(|event| event == DiscreteTime::MAX) {
+            return AfterQuietTick::Halt;
         }
+
+        self.skip_up_to.map_or(AfterQuietTick::Step, |bound| {
+            AfterQuietTick::JumpTo(next_event.map_or(bound, |event| event.min(bound)))
+        })
     }
 }
 
@@ -1599,9 +1623,6 @@ impl<M> Simulation<M> {
         );
         let quiet_ticks =
             QuietTicks::new(&self.halt, self.enable_agent_asleep_cycles_metric, until);
-        // Only an unbounded `Halt::Never` run would otherwise spin forever
-        // once nothing can happen; `When` predicates may depend on time.
-        let ends_when_idle = matches!(self.halt, Halt::Never) && until.is_none();
 
         // The halt check comes first, so a run that both halts and reaches
         // `until` at one tick completes.
@@ -1647,18 +1668,17 @@ impl<M> Simulation<M> {
                 &self.agents,
                 self.enable_agent_asleep_cycles_metric,
             );
+
             // A tick without callbacks issued no commands, so state can change
             // again only when an agent becomes runnable or a delayed message
             // arrives.
-            if callbacks == 0 && (quiet_ticks != QuietTicks::Observed || ends_when_idle) {
-                let next_event = self.next_event(&scheduler);
-                // Tick `u64::MAX` can never run, so an event then is unreachable.
-                if ends_when_idle && next_event.is_none_or(|event| event == DiscreteTime::MAX) {
-                    break RunOutcome::Halted;
-                }
-                if let Some(target) = quiet_ticks.skip_to(next_event) {
-                    self.skip_quiet_ticks(&mut scheduler, target);
-                }
+            if callbacks == 0
+                && quiet_ticks.needs_next_event()
+                && self
+                    .after_quiet_tick(&mut scheduler, quiet_ticks)
+                    .is_break()
+            {
+                break RunOutcome::Halted;
             }
         };
         scheduler.finish(self.time, &mut self.agents);
@@ -1688,15 +1708,29 @@ impl<M> Simulation<M> {
         next_agent.into_iter().chain(next_arrival).min()
     }
 
-    /// Jumps from a tick without callbacks to `target`, the next tick at which
-    /// anything happens within the halt or pause time, and delivers what
-    /// arrives then. Kept out of line, since busy runs never take it.
+    /// Takes the step after a tick without callbacks: jumps to the next tick
+    /// at which anything happens within the halt or pause time and delivers
+    /// what arrives then, or breaks once nothing can ever happen. Kept out of
+    /// line, since busy runs never take it.
     #[inline(never)]
-    fn skip_quiet_ticks(&mut self, scheduler: &mut Scheduler, target: DiscreteTime) {
-        self.time = self.time.max(target);
-        if self.next_arrival <= self.time {
-            self.deliver_due(self.time, scheduler.sparse_mut());
+    fn after_quiet_tick(
+        &mut self,
+        scheduler: &mut Scheduler,
+        quiet_ticks: QuietTicks,
+    ) -> ControlFlow<()> {
+        match quiet_ticks.after(self.next_event(scheduler)) {
+            AfterQuietTick::Halt => return ControlFlow::Break(()),
+            AfterQuietTick::JumpTo(target) => {
+                self.time = self.time.max(target);
+
+                if self.next_arrival <= self.time {
+                    self.deliver_due(self.time, scheduler.sparse_mut());
+                }
+            }
+            AfterQuietTick::Step => {}
         }
+
+        ControlFlow::Continue(())
     }
 
     /// Borrows the agents mutably beside the inputs every visit shares.
@@ -2414,39 +2448,6 @@ mod tests {
             simulation.calc_queue_len_statistics().get("consumer"),
             Some(&3)
         );
-    }
-
-    #[test]
-    fn quiet_ticks_skip_only_unobserved_ticks_and_stop_at_the_bound() {
-        let when = Halt::<()>::when(|_| false);
-        assert_eq!(QuietTicks::Observed, QuietTicks::new(&when, false, Some(3)));
-        assert_eq!(
-            QuietTicks::Observed,
-            QuietTicks::new(&Halt::<()>::Never, true, None)
-        );
-        assert_eq!(
-            QuietTicks::SkipUpTo(3),
-            QuietTicks::new(&Halt::<()>::AtTime(5), false, Some(3))
-        );
-        assert_eq!(
-            QuietTicks::SkipUpTo(5),
-            QuietTicks::new(&Halt::<()>::AtTime(5), false, Some(8))
-        );
-        assert_eq!(
-            QuietTicks::SkipUpTo(8),
-            QuietTicks::new(&Halt::<()>::Never, false, Some(8))
-        );
-        assert_eq!(
-            QuietTicks::SkipUnbounded,
-            QuietTicks::new(&Halt::<()>::Never, false, None)
-        );
-
-        assert_eq!(None, QuietTicks::Observed.skip_to(Some(2)));
-        assert_eq!(Some(2), QuietTicks::SkipUpTo(5).skip_to(Some(2)));
-        assert_eq!(Some(5), QuietTicks::SkipUpTo(5).skip_to(Some(9)));
-        assert_eq!(Some(5), QuietTicks::SkipUpTo(5).skip_to(None));
-        assert_eq!(Some(9), QuietTicks::SkipUnbounded.skip_to(Some(9)));
-        assert_eq!(None, QuietTicks::SkipUnbounded.skip_to(None));
     }
 
     #[test]

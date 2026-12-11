@@ -14,8 +14,9 @@ entries first.
 =Simulation::run= and =run_until= no longer stop at =yield_control= points, so
 =rollout_branches=, =evaluate_branch_replications=, and =forensic_replay= run
 branches to their halt; only =run_until_yield= pauses at yields. A
-=Halt::Never= run with no pause time ends with =RunOutcome::Halted= once no
-agent can ever act again, instead of spinning towards =u64::MAX=. Same-tick
+=Halt::Never= run ends with =RunOutcome::Halted= once no agent can ever act
+again, instead of spinning towards =u64::MAX= or skipping to its pause time, so
+pausing it with =run_until= does not change where it ends. Same-tick
 cancellations of one-tick timers record =TimerCancelled=, and =forensic_replay=
 discards events recorded before its window.
 

@@ -989,7 +989,9 @@ fn never_halting_runs_end_once_no_agent_can_ever_act() {
                 .build_or_panic();
             assert_eq!(RunOutcome::Halted, sim.run_until_yield(None));
             assert_eq!(SimulationMode::Completed, sim.mode());
-            assert!(sim.time() < 10, "ended at tick {}", sim.time());
+            // Consumes at ticks 0 and 3, wakes to an empty queue at 6, and
+            // idle tick 6 shows nothing can happen.
+            assert_eq!(7, sim.time());
             assert!(
                 sim.agents()
                     .iter()
@@ -1006,6 +1008,48 @@ fn never_halting_runs_end_once_no_agent_can_ever_act() {
         assert_eq!(SimulationMode::Completed, sim.mode());
         // Tick 0 puts it to sleep; idle tick 1 shows nothing can happen.
         assert_eq!(2, sim.time());
+    }
+}
+
+#[test]
+fn pausing_a_never_halting_run_does_not_change_where_it_ends() {
+    for asleep_metric in [false, true] {
+        for consumers in [1, 70] {
+            let build = || {
+                Simulation::<()>::builder(Halt::Never)
+                    .asleep_cycles_metric(asleep_metric)
+                    .agents((0..consumers).map(|index| {
+                        periodic_consumer(format!("consumer-{index}"), 3)
+                            .initial_queue([Message::new(0, ()), Message::new(0, ())])
+                    }))
+                    .build_or_panic()
+            };
+            let asleep = |sim: &Simulation<()>| -> Vec<simul::DiscreteTime> {
+                sim.agents()
+                    .iter()
+                    .map(simul::agent::SimulationAgent::asleep_cycle_count)
+                    .collect()
+            };
+            let mut whole = build();
+            whole.run();
+            let end = whole.time();
+
+            for pause in 1..end + 3 {
+                let mut pieces = build();
+                pieces.run_until(pause);
+
+                if pause < end {
+                    assert_eq!(SimulationMode::Paused, pieces.mode(), "pause {pause}");
+                    assert_eq!(pause, pieces.time());
+                    pieces.run();
+                }
+
+                // A pause at or past the idle end does not postpone it.
+                assert_eq!(SimulationMode::Completed, pieces.mode(), "pause {pause}");
+                assert_eq!(end, pieces.time(), "pause {pause}");
+                assert_eq!(asleep(&whole), asleep(&pieces), "pause {pause}");
+            }
+        }
     }
 }
 
