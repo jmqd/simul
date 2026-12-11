@@ -915,6 +915,27 @@ impl PySimulation {
             .map_or(Ok(()), Err)
     }
 
+    /// Re-raises any callback exception, else reports how the last
+    /// `Simulation::run` or `Simulation::run_until` ended. They return
+    /// nothing and ignore yields, so the mode and halt reason tell.
+    fn finished_run_outcome(&mut self) -> PyResult<PyRunOutcome> {
+        self.take_callback_error()?;
+        let sim = self.ensure_built()?;
+        let outcome = match sim.mode() {
+            SimulationMode::Completed => sim.halt_reason().map_or(RunOutcome::Halted, |reason| {
+                RunOutcome::Interrupted(reason.to_owned())
+            }),
+            SimulationMode::Paused => RunOutcome::PausedAtTime,
+            SimulationMode::Constructed | SimulationMode::Running | SimulationMode::Failed => {
+                return Err(PyRuntimeError::new_err(
+                    "simulation run returned without completing or pausing",
+                ));
+            }
+        };
+
+        Ok(outcome.into())
+    }
+
     /// Queues an agent for construction when the simulation is first built.
     fn push_pending(
         &mut self,
@@ -1051,14 +1072,18 @@ impl PySimulation {
         self.push_pending(name, asleep_until, kind)
     }
 
-    /// Runs the simulation until halt, interrupt, or yield.
+    /// Runs the simulation until it halts or is interrupted; `yield_control`
+    /// requests do not stop it.
     fn run(&mut self) -> PyResult<PyRunOutcome> {
-        self.run_until_yield(None)
+        self.ensure_built()?.run();
+        self.finished_run_outcome()
     }
 
-    /// Runs until `time` (without executing `time`), halt, interrupt, or yield.
+    /// Runs until `time` (without executing `time`) unless the run halts or
+    /// is interrupted first; `yield_control` requests do not stop it.
     fn run_until(&mut self, time: u64) -> PyResult<PyRunOutcome> {
-        self.run_until_yield(Some(time))
+        self.ensure_built()?.run_until(time);
+        self.finished_run_outcome()
     }
 
     /// Runs until an agent yields, `max_time` is reached, or the run halts.

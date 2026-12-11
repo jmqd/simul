@@ -424,8 +424,8 @@ pub(crate) enum SpecialCommand<M> {
         /// Handle of the timer to cancel.
         timer: TimerId,
     },
-    /// Pause the simulation after this tick and yield control to an external
-    /// controller with the given tag.
+    /// Pause a `run_until_yield` run after this tick and yield control to an
+    /// external controller with the given tag.
     YieldControl {
         /// Identity of the agent requesting the yield.
         sender: AgentId,
@@ -984,17 +984,20 @@ impl<'a, M> AgentContext<'a, M> {
         });
     }
 
-    /// Requests that the simulation pause after the current tick completes,
-    /// yielding control to an external caller (such as an RL policy, LLM
-    /// agent, or counterfactual rollout planner).
+    /// Requests that a
+    /// [`Simulation::run_until_yield`](crate::Simulation::run_until_yield) run
+    /// pause after the current tick completes, yielding control to an external
+    /// caller (such as an RL policy, LLM agent, or counterfactual rollout
+    /// planner). [`Simulation::run`](crate::Simulation::run) and
+    /// [`Simulation::run_until`](crate::Simulation::run_until) ignore the
+    /// request.
     ///
     /// Remaining agents finish this tick and all buffered commands are applied
     /// in order before the simulation enters
     /// [`SimulationMode::Paused`](crate::SimulationMode::Paused). The first
-    /// yield in issue order is returned by
-    /// [`Simulation::run_until_yield`](crate::Simulation::run_until_yield) and
-    /// readable through [`Simulation::yield_tag`](crate::Simulation::yield_tag)
-    /// and [`Simulation::yielded_by`](crate::Simulation::yielded_by). A halt
+    /// yield in issue order is returned by `run_until_yield` and readable
+    /// through [`Simulation::yield_tag`](crate::Simulation::yield_tag) and
+    /// [`Simulation::yielded_by`](crate::Simulation::yielded_by). A halt
     /// interrupt in the same tick takes precedence over a yield.
     #[inline]
     pub fn yield_control(&mut self, tag: &str) {

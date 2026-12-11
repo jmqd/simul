@@ -31,6 +31,17 @@ class FailingAgent:
         raise ValueError("boom from python")
 
 
+class YieldTwiceAgent:
+    def __init__(self, stop_at=None):
+        self.stop_at = stop_at
+
+    def on_tick(self, ctx):
+        if ctx.time in (5, 10):
+            ctx.yield_control("decide")
+        if ctx.time == self.stop_at:
+            ctx.send_halt_interrupt("stop")
+
+
 class LockHoldingAgent:
     def __init__(self):
         self.lock = threading.Lock()
@@ -151,6 +162,28 @@ class TestSimulBindings(unittest.TestCase):
         # Windowed forensic Perfetto export on a clone.
         forensic = json.loads(sim.forensic_trace_perfetto(15, 20))
         self.assertIn("traceEvents", forensic)
+
+    def test_run_and_run_until_continue_past_yields(self):
+        sim = simul.Simulation(halt_time=20)
+        sim.add_agent("actor", YieldTwiceAgent(), proactive=True)
+        outcome = sim.run_until_yield()
+        self.assertEqual((outcome.kind, sim.time), ("yielded", 6))
+
+        branch = sim.clone_snapshot()
+        outcome = branch.run_until(15)
+        self.assertEqual((outcome.kind, branch.time), ("paused_at_time", 15))
+        self.assertEqual(branch.run().kind, "halted")
+        self.assertEqual(branch.time, 20)
+
+        stopped = sim.clone_snapshot()
+        stopped.agent("actor").stop_at = 12
+        outcome = stopped.run()
+        self.assertEqual((outcome.kind, outcome.reason), ("interrupted", "stop"))
+        self.assertEqual(stopped.time, 13)
+
+        # Only run_until_yield pauses at the next yield.
+        self.assertEqual(sim.run_until_yield().kind, "yielded")
+        self.assertEqual(sim.time, 11)
 
     def test_python_exception_propagates_cleanly(self):
         sim = simul.Simulation(halt_time=5)

@@ -11,14 +11,15 @@ Breaking API changes: =AgentMode::AsleepUntil(t)= becomes
 entries first.
 
 ** DONE Fix engine, sampler, and binding defects found in review
-=Simulation::run= and =run_until= no longer stop at =yield_control= points, so
-=rollout_branches=, =evaluate_branch_replications=, and =forensic_replay= run
-branches to their halt; only =run_until_yield= pauses at yields. A
-=Halt::Never= run ends with =RunOutcome::Halted= once no agent can ever act
-again, instead of spinning towards =u64::MAX= or skipping to its pause time, so
-pausing it with =run_until= does not change where it ends. Same-tick
-cancellations of one-tick timers record =TimerCancelled=, and =forensic_replay=
-discards events recorded before its window.
+=Simulation::run= and =run_until=, in Rust and in Python, no longer stop at
+=yield_control= points, so =rollout_branches=, =evaluate_branch_replications=,
+=forensic_replay=, and Python =clone_snapshot= branches run to their halt; only
+=run_until_yield= pauses at yields. A =Halt::Never= run ends with
+=RunOutcome::Halted= once no agent can ever act again, instead of spinning
+towards =u64::MAX= or skipping to its pause time, so pausing it with =run_until=
+does not change where it ends. Same-tick cancellations of one-tick timers record
+=TimerCancelled=, and =forensic_replay= discards events recorded before its
+window.
 
 =sample_sobol= and =sample_sobol_scrambled= use the published Joe & Kuo
 direction numbers (dimensions 14-18 and 21-31 change) and return
@@ -29,7 +30,8 @@ cross-entropy integer dimensions give every integer an equal-width bin, so
 integer draws, fits, and =dimension_mean= change. =SeededRandomSearch::ask= no
 longer reserves its whole limit up front.
 
-Breaking: =RunError::WorkloadPanic= becomes =WorkloadPanic { trial }=; error
+Breaking: =run= and =run_until= ignore yields, and idle =Halt::Never= runs end
+(both above); =RunError::WorkloadPanic= becomes =WorkloadPanic { trial }=; error
 =Display= strings no longer repeat their =source()=; =select_pareto_frontier=
 rejects any repeated =CandidateId=; =dominates= panics on mismatched lengths.
 Add =ReplayKey::new= to rebuild a stored replay key. Python: =clone_snapshot=
