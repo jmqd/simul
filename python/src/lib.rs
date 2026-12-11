@@ -470,6 +470,10 @@ impl PyCustomAgent {
                         self.timer_map.retain(|_, timer| timer.arrival() > now);
                         self.timer_prune_at =
                             self.timer_map.len().saturating_mul(2).max(TIMER_PRUNE_MIN);
+                        // `retain` scans every bucket, so release a burst's
+                        // buckets to keep later prunes proportional to the
+                        // live timers.
+                        self.timer_map.shrink_to(self.timer_prune_at);
                     }
                     self.timer_map.insert(local_id, timer);
                 }
