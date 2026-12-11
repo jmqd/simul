@@ -2044,7 +2044,7 @@ impl fmt::Display for ReduceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => formatter.write_str("cannot reduce an empty observation set"),
-            Self::NonFinite(source) => write!(formatter, "invalid scalar observation: {source}"),
+            Self::NonFinite(_) => formatter.write_str("invalid scalar observation"),
             Self::ArithmeticOverflow => {
                 formatter.write_str("scalar reduction exceeded representable finite arithmetic")
             }
@@ -3311,6 +3311,14 @@ mod tests {
         assert_eq!(
             Some(source_text),
             allocation.source().map(ToString::to_string)
+        );
+
+        let non_finite = NonFiniteValue { value: f64::NAN };
+        let reduce = ReduceError::NonFinite(non_finite);
+        assert!(!reduce.to_string().contains(&non_finite.to_string()));
+        assert_eq!(
+            Some(non_finite.to_string()),
+            reduce.source().map(ToString::to_string)
         );
 
         #[cfg(feature = "parallel")]

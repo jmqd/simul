@@ -226,6 +226,13 @@ class TestSimulBindings(unittest.TestCase):
         self.assertEqual(sink.received, ["first"])
         self.assertGreater(sink.churn, 1000)
 
+    def test_rejected_observation_names_its_cause_once(self):
+        with self.assertRaises(ValueError) as raised:
+            simul.ScalarSummary.from_values([1.0, float("nan")])
+        message = str(raised.exception)
+        self.assertIn("invalid scalar observation", message)
+        self.assertEqual(message.count("non-finite"), 1, message)
+
     def test_quantiles_cvar_paired_crn_and_bernoulli(self):
         q = simul.QuantileSummary.from_values([10.0, 20.0, 30.0, 40.0, 100.0])
         self.assertEqual(q.count, 5)
