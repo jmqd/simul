@@ -805,11 +805,11 @@ pub fn sample_latin_hypercube(
     }
     let deriver = SeedDeriver::new(master_seed);
     let n_f64 = samples as f64;
-    let token = u64::try_from(samples).unwrap_or(u64::MAX);
+    let samples_u64 = u64::try_from(samples).unwrap_or(u64::MAX);
     let mut strata: Vec<usize> = (0..samples).collect();
     for (dimension, &(lower, upper)) in bounds.iter().enumerate() {
         let mut rng = deriver
-            .lhs_dimension_seed(token, u64::try_from(dimension).unwrap_or(u64::MAX))
+            .lhs_dimension_seed(samples_u64, u64::try_from(dimension).unwrap_or(u64::MAX))
             .rng();
         // Reset and Fisher-Yates shuffle strata for this dimension.
         for (index, slot) in strata.iter_mut().enumerate() {
