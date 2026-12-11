@@ -35,8 +35,9 @@ Breaking: =run= and =run_until= ignore yields, and idle =Halt::Never= runs end
 =Display= strings no longer repeat their =source()=; =select_pareto_frontier=
 rejects any repeated =CandidateId=; =dominates= panics on mismatched lengths.
 Add =ReplayKey::new= to rebuild a stored replay key. Python: =clone_snapshot=
-raises when an agent cannot be deep-copied, fired timers are pruned, and
-invalid =send_to=, =send_after=, and =sleep_for= arguments raise =ValueError=.
+raises when an agent cannot be deep-copied, =forensic_trace_perfetto= raises
+what an agent raises during its replay, fired timers are pruned, and invalid
+=send_to=, =send_after=, and =sleep_for= arguments raise =ValueError=.
 
 ** DONE Add =examples/connection_pool/= sizing & nested-pool deadlock showcase
 Add a configurable five-agent database connection-pool simulation in
