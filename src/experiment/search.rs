@@ -1703,6 +1703,32 @@ mod tests {
     }
 
     #[test]
+    fn doe_design_sequences_are_frozen() {
+        let bounds = [(0.0, 1.0), (-2.0, 3.0)];
+        let seed = MasterSeed::from_u64(42);
+        let lhs = sample_latin_hypercube(seed, 3, &bounds).expect("lhs");
+        let scrambled = sample_sobol_scrambled(seed, 3, &bounds).expect("scrambled sobol");
+        let expected_lhs: [[u64; 2]; 3] = [
+            [0x3fdd_fb5f_82fe_99ff, 0xbff8_c1c7_0188_a204],
+            [0x3fe9_aecf_49aa_0ab0, 0x3fd1_62a3_eef4_5ae8],
+            [0x3fc5_4404_42c0_eebb, 0x4005_64cd_7a44_61c0],
+        ];
+        let expected_scrambled: [[u64; 2]; 3] = [
+            [0x3fd7_c3cf_ce00_0000, 0x3ffa_fc5d_9850_0000],
+            [0x3feb_e1e7_e700_0000, 0xbfea_0744_cf60_0000],
+            [0x3fe3_e1e7_e700_0000, 0x4007_7e2e_cc28_0000],
+        ];
+
+        for (points, expected) in [(lhs, expected_lhs), (scrambled, expected_scrambled)] {
+            for (point, expected) in points.iter().zip(expected) {
+                for (&actual, expected) in point.iter().zip(expected) {
+                    assert_f64_bits_eq(actual, f64::from_bits(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn selecting_summary_is_retained_without_regeneration() {
         let mut generated = 0_u64;
         let generator = move |_: &mut TrialRng| {

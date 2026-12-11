@@ -2859,6 +2859,8 @@ mod tests {
             seed_hex(trial.independent_seed(TrialStream::ExecutionNoise, &"x".repeat(156))),
             seed_hex(trial.independent_seed(TrialStream::ExecutionNoise, &"x".repeat(157))),
             seed_hex(trial.common_seed(TrialStream::ExecutionNoise, &"x".repeat(2_000))),
+            seed_hex(deriver.lhs_dimension_seed(32, 7)),
+            seed_hex(deriver.sobol_shift_seed(7)),
         ];
         assert_eq!(
             [
@@ -2871,6 +2873,8 @@ mod tests {
                 "9f86dca27e8e7da29be8e270723a5279d8269fe049bca29fdcd0d8356b6c9c2c",
                 "5f2ac546d7959e4a6d24ccbb9e756952f9930448b6a2b94abbc143e724325e29",
                 "826b2c1861f8c3dcf4ec5b8872b16a5266488494eda35db39c32ee66ef23cfd1",
+                "522d586a493a17e9ba724e2ddc29ba92bc6f131505399574108f5f34c9941048",
+                "8ac843ea3e88679fe28ce3dec8f90ed3a07f4ac14271c7d2c7450397d243beac",
             ],
             vectors
         );
