@@ -1250,14 +1250,22 @@ impl PySimulation {
             .map(SimulationTrace::to_perfetto_json))
     }
 
-    /// Runs a windowed forensic trace on a clone of this simulation over `[start, end)`.
+    /// Runs a windowed forensic trace on a clone of this simulation over
+    /// `[start, end)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exception a custom agent raised during the replay, rather
+    /// than the trace of a replay cut short by it.
     #[pyo3(signature = (start, end=None))]
     fn forensic_trace_perfetto(&mut self, start: u64, end: Option<u64>) -> PyResult<String> {
-        let cloned = self.clone_snapshot()?;
-        let Some(sim) = cloned.built else {
+        let mut cloned = self.clone_snapshot()?;
+
+        let Some(sim) = cloned.built.take() else {
             return Err(PyRuntimeError::new_err("simulation not initialized"));
         };
         let report = forensic_replay_with_payloads(sim, ReplayWindow::new(start, end));
+        cloned.take_callback_error()?;
         Ok(report.trace.to_perfetto_json())
     }
 }

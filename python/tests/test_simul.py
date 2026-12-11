@@ -31,6 +31,15 @@ class FailingAgent:
         raise ValueError("boom from python")
 
 
+class FailsFromAgent:
+    def __init__(self, fail_at):
+        self.fail_at = fail_at
+
+    def on_tick(self, ctx):
+        if ctx.time >= self.fail_at:
+            raise ValueError("boom during replay")
+
+
 class YieldTwiceAgent:
     def __init__(self, stop_at=None):
         self.stop_at = stop_at
@@ -190,6 +199,15 @@ class TestSimulBindings(unittest.TestCase):
         sim.add_agent("bad", FailingAgent(), proactive=True)
         with self.assertRaisesRegex(ValueError, "boom from python"):
             sim.run()
+
+    def test_forensic_trace_raises_exceptions_from_the_replay(self):
+        sim = simul.Simulation(halt_time=10)
+        sim.add_agent("late", FailsFromAgent(fail_at=5), proactive=True)
+        sim.run_until(3)
+        with self.assertRaisesRegex(ValueError, "boom during replay"):
+            sim.forensic_trace_perfetto(0, 8)
+        # The replay ran on a clone, so the trunk is still paused at tick 3.
+        self.assertEqual((sim.mode, sim.time), ("paused", 3))
 
     def test_clone_snapshot_raises_when_agent_cannot_be_deep_copied(self):
         sim = simul.Simulation(halt_time=5)
