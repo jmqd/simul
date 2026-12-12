@@ -1,6 +1,6 @@
 #+title: Changelog
 
-* 0.7.0 (unreleased)
+* 0.7.0 (2026-12-12)
 A breaking release building with the Rust 2024 edition (MSRV remains 1.85).
 Breaking API changes: =AgentMode::AsleepUntil(t)= becomes
 =AgentMode::AsleepUntil { until, then }= (removing =wake_mode= from
