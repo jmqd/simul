@@ -529,6 +529,7 @@ fn sim_timer_rpc() -> Fingerprint {
     let caller = simulation.agents()[0]
         .downcast_ref::<Caller>()
         .expect("the first agent is the caller");
+
     counts(&simulation)
         .mix(caller.latency)
         .mix(caller.expired)
@@ -545,6 +546,7 @@ struct Arrivals {
 impl Agent for Arrivals {
     fn on_tick(&mut self, ctx: &mut AgentContext<'_>) {
         let mut rng = ctx.rng();
+
         if rng.uniform_f64() < 0.1 {
             self.total += rng.uniform_f64();
             ctx.send_to(AgentId::new(1), ());
@@ -566,6 +568,7 @@ fn sim_tick_draws() -> Fingerprint {
     let arrivals = simulation.agents()[0]
         .downcast_ref::<Arrivals>()
         .expect("the first agent draws arrivals");
+
     counts(&simulation).mix_f64(arrivals.total)
 }
 
