@@ -19,8 +19,8 @@
 )]
 
 use simul::agent::{
-    Agent, AgentContext, AgentInitializer, MessageProcessingStatus, periodic_consumer,
-    periodic_producer,
+    Agent, AgentContext, AgentId, AgentInitializer, MessageProcessingStatus, TimerId,
+    geometric_consumer, geometric_producer, periodic_consumer, periodic_producer,
 };
 use simul::experiment::search::{SearchStrategy, SeededRandomSearch, Told, sample_bounded};
 use simul::experiment::{
@@ -63,6 +63,9 @@ const WORKLOADS: &[Workload] = &[
     workload("sim/sparse_512", 1, sim_sparse),
     workload("sim/sparse_512_scheduled", 1, sim_sparse_scheduled),
     workload("sim/relay_ring_16", 1, sim_relay_ring),
+    workload("sim/timer_rpc_10k", 1, sim_timer_rpc),
+    workload("sim/tick_draws_10k", 2, sim_tick_draws),
+    workload("sim/geometric_queue", 1, sim_geometric_queue),
     workload("exp/search_sim_1000", 1, exp_search_sim),
     workload("exp/run_serial_4096", 1, exp_run_serial),
     #[cfg(feature = "parallel")]
@@ -436,6 +439,148 @@ fn sim_relay_ring() -> Fingerprint {
             let payload = &message.payload;
             fingerprint.mix(payload.iter().map(|&byte| u64::from(byte)).sum())
         })
+}
+
+/// Digests the final time plus every agent's counts, queue, and mean wait, for
+/// workloads that run without message history as most models do.
+fn counts<M>(simulation: &Simulation<M>) -> Fingerprint {
+    simulation.agents().iter().fold(
+        Fingerprint::new().mix(simulation.time()),
+        |fingerprint, agent| {
+            fingerprint
+                .mix_len(agent.state.queue.len())
+                .mix(agent.consumed_count())
+                .mix(agent.produced_count())
+                .mix_f64(agent.avg_wait().unwrap_or(f64::NAN))
+        },
+    )
+}
+
+/// Payload of the remote-call workload, sized like a small model's enum.
+#[derive(Clone, Copy, Debug)]
+enum Call {
+    Request { id: usize, issued: u64, work: u64 },
+    Reply { id: usize, issued: u64 },
+    Timeout { id: usize },
+}
+
+/// Issues one remote call per tick, each with a timeout that a reply cancels.
+#[derive(Clone, Debug, Default)]
+struct Caller {
+    timeouts: Vec<Option<TimerId>>,
+    latency: u64,
+    expired: u64,
+}
+
+impl Agent<Call> for Caller {
+    fn on_message(&mut self, ctx: &mut AgentContext<'_, Call>, message: &Message<Call>) {
+        match message.payload {
+            Call::Reply { id, issued } => {
+                if let Some(timer) = self.timeouts[id].take() {
+                    self.latency += ctx.time() - issued;
+                    ctx.cancel_timer(timer);
+                }
+            }
+            Call::Timeout { id } => {
+                self.expired += u64::from(self.timeouts[id].take().is_some());
+            }
+            Call::Request { .. } => {}
+        }
+    }
+
+    fn on_tick(&mut self, ctx: &mut AgentContext<'_, Call>) {
+        let id = self.timeouts.len();
+        let issued = ctx.time();
+        // A multiplicative hash spreads latencies without drawing randomness.
+        let hash = issued.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        let request = Call::Request {
+            id,
+            issued,
+            work: 5 + (hash >> 8) % 120,
+        };
+        ctx.send_after(1 + hash % 8, AgentId::new(1), request);
+        self.timeouts
+            .push(Some(ctx.send_after(100, ctx.id(), Call::Timeout { id })));
+    }
+}
+
+/// Replies to each remote call once its work is done.
+#[derive(Clone, Debug)]
+struct Callee;
+
+impl Agent<Call> for Callee {
+    fn on_message(&mut self, ctx: &mut AgentContext<'_, Call>, message: &Message<Call>) {
+        if let Call::Request { id, issued, work } = message.payload {
+            ctx.send_after(work, AgentId::new(0), Call::Reply { id, issued });
+        }
+    }
+}
+
+/// Remote calls over delayed messages, with cancelled and expired timeouts.
+fn sim_timer_rpc() -> Fingerprint {
+    let mut simulation = Simulation::builder(Halt::AtTime(10_000))
+        .agents([
+            AgentInitializer::proactive("caller", Caller::default()).drain_all_messages(),
+            AgentInitializer::reactive("callee", Callee).drain_all_messages(),
+        ])
+        .build()
+        .expect("unique names");
+    simulation.run();
+    let caller = simulation.agents()[0]
+        .downcast_ref::<Caller>()
+        .expect("the first agent is the caller");
+    counts(&simulation)
+        .mix(caller.latency)
+        .mix(caller.expired)
+        .mix_len(simulation.in_flight().len())
+}
+
+/// Draws from its own stream every tick and sends on some of them, as a
+/// Bernoulli or Poisson arrival process does.
+#[derive(Clone, Debug, Default)]
+struct Arrivals {
+    total: f64,
+}
+
+impl Agent for Arrivals {
+    fn on_tick(&mut self, ctx: &mut AgentContext<'_>) {
+        let mut rng = ctx.rng();
+        if rng.uniform_f64() < 0.1 {
+            self.total += rng.uniform_f64();
+            ctx.send_to(AgentId::new(1), ());
+        }
+    }
+}
+
+/// One stream per agent per tick, the most common use of simulation randomness.
+fn sim_tick_draws() -> Fingerprint {
+    let mut simulation = Simulation::builder(Halt::AtTime(10_000))
+        .seed(SEED)
+        .agents([
+            AgentInitializer::proactive("arrivals", Arrivals::default()),
+            periodic_consumer("sink", 1),
+        ])
+        .build()
+        .expect("unique names");
+    simulation.run();
+    let arrivals = simulation.agents()[0]
+        .downcast_ref::<Arrivals>()
+        .expect("the first agent draws arrivals");
+    counts(&simulation).mix_f64(arrivals.total)
+}
+
+/// A single-server queue whose events are many ticks apart.
+fn sim_geometric_queue() -> Fingerprint {
+    let mut simulation = Simulation::<()>::builder(Halt::AtTime(1_000_000))
+        .seed(SEED)
+        .agents([
+            geometric_producer("producer", 100.0, "server"),
+            geometric_consumer("server", 80.0),
+        ])
+        .build()
+        .expect("unique names");
+    simulation.run();
+    counts(&simulation)
 }
 
 /// The deterministic search benchmark: one simulation per proposed candidate.
