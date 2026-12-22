@@ -122,6 +122,7 @@ use message::Message;
 use trace::{SimulationTrace, TraceEventKind, TraceRecorder, debug_format_payload};
 use wheel::Sleepers;
 
+use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -910,6 +911,14 @@ fn record_trace_sent<M>(
     }
 }
 
+/// Reserves room in a small simulation's queue at its first message, so that
+/// agents that never receive one allocate none.
+#[cold]
+#[inline(never)]
+fn reserve_first_messages<M>(queue: &mut VecDeque<Message<M>>) {
+    queue.reserve(SMALL_SIMULATION_HISTORY);
+}
+
 /// Returns the first agent in issue order that cancelled `timer` this tick,
 /// given cancellations stably sorted by timer.
 fn canceller_of(cancelled: &[(TimerId, AgentId)], timer: TimerId) -> Option<AgentId> {
@@ -1213,7 +1222,11 @@ impl<M> Simulation<M> {
                     message.destination = Some(AgentId::from_handle(handle));
                 }
 
-                queue.reserve(history_capacity);
+                // Most agents that start with messages receive more.
+                if !queue.is_empty() {
+                    queue.reserve(history_capacity);
+                }
+
                 SimulationAgent {
                     agent: agent_initializer.agent,
                     name: agent_initializer.options.name,
@@ -2249,7 +2262,12 @@ impl<M> Simulation<M> {
         trace_active: bool,
     ) {
         let source = message.source;
+        let is_small = self.agents.len() <= LINEAR_NAME_SCAN_LIMIT;
         let receiver = &mut self.agents[destination.index()];
+
+        if receiver.state.queue.capacity() == 0 && is_small {
+            reserve_first_messages(&mut receiver.state.queue);
+        }
 
         receiver.state.queue.push_back(message);
         if self.enable_queue_depth_metric {
