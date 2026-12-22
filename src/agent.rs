@@ -1,3 +1,4 @@
+use crate::experiment::chacha::{BLOCK_WORDS, Block, WIDE_BLOCKS, WIDE_BLOCKS_ARE_CHEAP};
 use crate::experiment::{AgentStreams, MasterSeed, SeedDeriver, TrialRng};
 use crate::in_flight::{InFlight, SlotId};
 use crate::{DiscreteTime, SimulationError, message::Message};
@@ -529,6 +530,119 @@ pub enum MessageProcessingStatus {
     InProgress,
 }
 
+/// Largest simulation whose agents compute streams ahead. Half a kilobyte per
+/// agent halves the cost of a draw at up to 10,000 agents on an M2 Max, but at
+/// 100,000 the blocks fall out of cache and cost up to 30% more than they save.
+const MAX_AGENTS_AHEAD: usize = 1 << 14;
+
+/// First blocks of an agent's streams, computed ahead for evenly spaced ticks.
+#[derive(Clone)]
+struct StreamsAhead {
+    /// Index of the first block not yet passed.
+    next: usize,
+    /// The tick of that block's stream.
+    next_tick: DiscreteTime,
+    /// Ticks between blocks.
+    gap: DiscreteTime,
+    /// The blocks.
+    blocks: [Block; WIDE_BLOCKS],
+}
+
+impl StreamsAhead {
+    /// Returns the block for `tick`, if it was computed, and drops those for
+    /// earlier ticks.
+    #[inline]
+    fn take(&mut self, tick: DiscreteTime) -> Option<&Block> {
+        while self.next < WIDE_BLOCKS && self.next_tick <= tick {
+            let (index, index_tick) = (self.next, self.next_tick);
+            self.next += 1;
+            self.next_tick = index_tick.wrapping_add(self.gap);
+
+            if index_tick == tick {
+                return self.blocks.get(index);
+            }
+        }
+
+        None
+    }
+}
+
+/// One agent's stream root, with streams computed ahead while the agent draws
+/// at even intervals.
+///
+/// Most agents that draw do so every tick or every fixed period, and eight
+/// first blocks cost less than three computed one by one. Looking ahead only
+/// moves work: a stream's words depend on nothing but its root and tick.
+#[derive(Clone)]
+struct AgentStream {
+    /// Key of every stream of this agent.
+    root: AgentStreams,
+    /// The latest tick in which the agent drew.
+    last_tick: DiscreteTime,
+    /// Ticks between that and the draw before it; zero before the second.
+    gap: DiscreteTime,
+    /// Allocated once the agent draws at even intervals.
+    ahead: Option<Box<StreamsAhead>>,
+}
+
+// The key and keystream words only add noise.
+impl fmt::Debug for AgentStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.root.fmt(f)
+    }
+}
+
+impl AgentStream {
+    /// Creates the streams of one agent that has not drawn yet.
+    const fn new(root: AgentStreams) -> Self {
+        Self {
+            root,
+            last_tick: 0,
+            gap: 0,
+            ahead: None,
+        }
+    }
+
+    /// Returns the stream for the first draw request of `tick`, looking ahead
+    /// from it only if `may_look_ahead`.
+    #[inline]
+    fn first_of_tick(&mut self, tick: DiscreteTime, may_look_ahead: bool) -> TrialRng {
+        let gap = tick.wrapping_sub(self.last_tick);
+        let even = gap == self.gap && gap != 0;
+        self.gap = gap;
+        self.last_tick = tick;
+
+        if let Some(block) = self.ahead.as_mut().and_then(|ahead| ahead.take(tick)) {
+            return self.root.rng_from_first_block(tick, block);
+        }
+
+        if WIDE_BLOCKS_ARE_CHEAP && even && may_look_ahead {
+            return self.look_ahead(tick, gap);
+        }
+
+        self.root.rng(tick, 0)
+    }
+
+    /// Computes the streams of `tick` and the next few even intervals, and
+    /// returns the first.
+    #[inline(never)]
+    fn look_ahead(&mut self, tick: DiscreteTime, gap: DiscreteTime) -> TrialRng {
+        let ahead = self.ahead.get_or_insert_with(|| {
+            Box::new(StreamsAhead {
+                next: 0,
+                next_tick: 0,
+                gap: 0,
+                blocks: [[0; BLOCK_WORDS]; WIDE_BLOCKS],
+            })
+        });
+        self.root.first_blocks(tick, gap, &mut ahead.blocks);
+        ahead.next = 1;
+        ahead.next_tick = tick.wrapping_add(gap);
+        ahead.gap = gap;
+        self.root.rng_from_first_block(tick, &ahead.blocks[0])
+    }
+}
+
 /// Lazily derived per-agent stream roots for one simulation.
 ///
 /// Simulations whose agents never draw randomness allocate nothing and hash
@@ -537,8 +651,8 @@ pub enum MessageProcessingStatus {
 pub(crate) struct AgentStreamCache {
     /// Root seed for every agent's stream.
     seed: MasterSeed,
-    /// Cached stream root per agent handle; empty until the first `rng()` call.
-    roots: Vec<Option<AgentStreams>>,
+    /// Streams per agent handle; empty until the first `rng()` call.
+    streams: Vec<Option<AgentStream>>,
 }
 
 impl AgentStreamCache {
@@ -546,35 +660,45 @@ impl AgentStreamCache {
     pub(crate) const fn new(seed: MasterSeed) -> Self {
         Self {
             seed,
-            roots: Vec::new(),
+            streams: Vec::new(),
         }
     }
 
-    /// Returns the cached stream root for `handle`, deriving and storing it on
-    /// the first call.
+    /// Returns the stream for draw request `call` of the agent at `handle`
+    /// during `tick`, deriving and storing its root on the first request.
     #[inline]
-    pub(crate) fn get_or_derive(
+    fn rng(
         &mut self,
         handle: usize,
         agent_count: usize,
         name: &str,
-    ) -> AgentStreams {
-        if let Some(&Some(root)) = self.roots.get(handle) {
-            return root;
+        tick: DiscreteTime,
+        call: u64,
+    ) -> TrialRng {
+        if self.streams.get(handle).is_none_or(Option::is_none) {
+            self.derive(handle, agent_count, name);
         }
-        self.derive(handle, agent_count, name)
+
+        let Some(stream) = &mut self.streams[handle] else {
+            panic!("the agent's stream root was derived above");
+        };
+
+        if call == 0 {
+            stream.first_of_tick(tick, agent_count <= MAX_AGENTS_AHEAD)
+        } else {
+            stream.root.rng(tick, call)
+        }
     }
 
     /// Allocates the cache table on first use and derives one agent's stream root.
     #[cold]
     #[inline(never)]
-    fn derive(&mut self, handle: usize, agent_count: usize, name: &str) -> AgentStreams {
-        if self.roots.is_empty() {
-            self.roots.resize(agent_count, None);
+    fn derive(&mut self, handle: usize, agent_count: usize, name: &str) {
+        if self.streams.is_empty() {
+            self.streams.resize(agent_count, None);
         }
         let root = SeedDeriver::new(self.seed).agent_streams(name);
-        self.roots[handle] = Some(root);
-        root
+        self.streams[handle] = Some(AgentStream::new(root));
     }
 }
 
@@ -787,14 +911,16 @@ impl<'a, M> AgentContext<'a, M> {
     /// rather than calling this per draw.
     #[must_use]
     pub fn rng(&mut self) -> TrialRng {
-        let root = self.tick_state.agent_streams.get_or_derive(
+        let call = self.calls;
+        self.calls += 1;
+
+        self.tick_state.agent_streams.rng(
             self.id.index(),
             self.meta.agent_count,
             self.name,
-        );
-        let call = self.calls;
-        self.calls += 1;
-        root.rng(self.meta.time, call)
+            self.meta.time,
+            call,
+        )
     }
 
     /// Returns the agent's name.

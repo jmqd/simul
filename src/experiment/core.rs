@@ -1,5 +1,8 @@
 //! Engine-independent deterministic experiment execution and reduction.
 
+use super::chacha::{
+    BLOCK_WORDS, Block, BlockPosition, WIDE_BLOCKS, chacha12_block, chacha12_blocks,
+};
 use chacha20::ChaCha12Rng;
 use rand::SeedableRng;
 use std::cmp::Ordering;
@@ -34,10 +37,6 @@ const DOE_SOBOL_SHIFT_NAMESPACE: &[u8] = b"simul/v1/doe-sobol-shift";
 /// (256 GiB) of the agent's tick stream; the first `2^32` requests of a tick
 /// get disjoint windows.
 const AGENT_CALL_WINDOW_BITS: u32 = 36;
-/// 32-bit words in one `ChaCha` block.
-const BLOCK_WORDS: usize = 16;
-/// The `ChaCha` "expand 32-byte k" constant words.
-const CHACHA_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 /// Scale converting the high 53 bits of a `u64` to the unit interval.
 const U64_TO_UNIT_F64: f64 = 1.0 / ((1_u64 << 53) as f64);
 /// Longest derivation input hashed from a stack buffer; longer inputs use the
@@ -572,24 +571,13 @@ enum Keystream {
 /// batch, so two alone cost no more than the batch they replace.
 const SINGLE_BLOCKS: u8 = 2;
 
-/// A block of a `ChaCha12` keystream.
-#[derive(Clone, Copy)]
-struct BlockPosition {
-    /// The cipher key.
-    key: [u8; 32],
-    /// The 64-bit stream number.
-    stream: u64,
-    /// The 64-bit block counter.
-    block: u64,
-}
-
 /// A block computed alone, and how far it has been read.
 #[derive(Clone, Copy)]
 struct SingleBlock {
     /// Where the block sits in the keystream.
     position: BlockPosition,
     /// The block's words.
-    words: [u32; BLOCK_WORDS],
+    words: Block,
     /// The next unread word.
     next: usize,
     /// How many blocks the stream has computed alone, this one included.
@@ -691,50 +679,6 @@ impl Keystream {
     }
 }
 
-/// Computes one `ChaCha12` block in the layout of `chacha20`'s RNG: a 64-bit
-/// block counter in words 12-13 and a 64-bit stream in words 14-15.
-fn chacha12_block(position: BlockPosition) -> [u32; BLOCK_WORDS] {
-    let BlockPosition { key, stream, block } = position;
-    let mut input = [0_u32; BLOCK_WORDS];
-    input[..4].copy_from_slice(&CHACHA_CONSTANTS);
-    for (word, bytes) in input[4..12].iter_mut().zip(key.chunks_exact(4)) {
-        *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    }
-    for (words, value) in input[12..].chunks_exact_mut(2).zip([block, stream]) {
-        let bytes = value.to_le_bytes();
-        words[0] = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        words[1] = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    }
-    let mut state = input;
-    for _ in 0..6 {
-        quarter_round(&mut state, 0, 4, 8, 12);
-        quarter_round(&mut state, 1, 5, 9, 13);
-        quarter_round(&mut state, 2, 6, 10, 14);
-        quarter_round(&mut state, 3, 7, 11, 15);
-        quarter_round(&mut state, 0, 5, 10, 15);
-        quarter_round(&mut state, 1, 6, 11, 12);
-        quarter_round(&mut state, 2, 7, 8, 13);
-        quarter_round(&mut state, 3, 4, 9, 14);
-    }
-    for (word, start) in state.iter_mut().zip(input) {
-        *word = word.wrapping_add(start);
-    }
-    state
-}
-
-/// One `ChaCha` quarter round over state words `a`, `b`, `c`, and `d`.
-#[inline]
-const fn quarter_round(state: &mut [u32; BLOCK_WORDS], a: usize, b: usize, c: usize, d: usize) {
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] = (state[d] ^ state[a]).rotate_left(16);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_left(12);
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] = (state[d] ^ state[a]).rotate_left(8);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_left(7);
-}
-
 impl TrialRng {
     /// Returns the next uniformly distributed `u64` from the stream.
     pub fn next_u64(&mut self) -> u64 {
@@ -789,6 +733,32 @@ impl AgentStreams {
             key: self.0,
             stream: tick,
             block: call << (AGENT_CALL_WINDOW_BITS - BLOCK_WORDS.trailing_zeros()),
+        }))
+    }
+
+    /// Fills `blocks` with the first block of the first draw request's stream
+    /// at `tick`, `tick + gap`, and so on, wrapping.
+    pub(crate) fn first_blocks(&self, tick: u64, gap: u64, blocks: &mut [Block; WIDE_BLOCKS]) {
+        let first = BlockPosition {
+            key: self.0,
+            stream: tick,
+            block: 0,
+        };
+        chacha12_blocks(first, gap, blocks);
+    }
+
+    /// Returns `self.rng(tick, 0)`, given its first block's `words`.
+    #[inline]
+    pub(crate) const fn rng_from_first_block(&self, tick: u64, words: &Block) -> TrialRng {
+        TrialRng(Keystream::Single(SingleBlock {
+            position: BlockPosition {
+                key: self.0,
+                stream: tick,
+                block: 0,
+            },
+            words: *words,
+            next: 0,
+            computed: 1,
         }))
     }
 }

@@ -10,6 +10,7 @@
 pub mod cross_entropy;
 
 pub use cross_entropy::*;
+pub(crate) mod chacha;
 mod core;
 pub use core::*;
 mod mixed_ce;
