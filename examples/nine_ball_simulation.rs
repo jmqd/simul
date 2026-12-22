@@ -2,9 +2,10 @@
 use rand::prelude::*;
 use rand_distr::weighted::WeightedIndex;
 use simul::agent::{Agent, AgentContext, AgentInitializer};
-use simul::experiment::MasterSeed;
+use simul::experiment::{CandidateId, FixedReplications, MasterSeed, TrialContext, TrialRecord};
 use simul::message::Message;
 use simul::{Halt, Simulation};
+use std::convert::Infallible;
 use std::sync::Arc;
 
 /// Scoring rules for a 9-ball match.
@@ -136,7 +137,43 @@ fn simulate_match(
 
 /// Matches per luck chance. Every luck chance replays the same match seeds,
 /// so the comparison between them uses common random numbers.
-const MATCHES: u64 = 32_768;
+const MATCHES: u32 = 32_768;
+
+/// Plays every match, on all cores when the `parallel` feature is enabled, and
+/// returns whether Alice won each. A match depends only on its number, so the
+/// results are the same either way.
+fn play_matches(
+    alice_wins: impl Fn(u64) -> bool + Send + Sync,
+) -> Vec<TrialRecord<bool, Infallible>> {
+    // Matches take their seeds from their numbers, not from this one.
+    let unused_seed = MasterSeed::from_u64(0);
+    let matches = FixedReplications::new(MATCHES, 0).trials(CandidateId::new(0), ());
+    let play = |(): &(), context: &TrialContext| {
+        Ok(alice_wins(context.key().replication().value().into()))
+    };
+
+    #[cfg(feature = "parallel")]
+    {
+        use simul::experiment::{ParallelConfig, run_parallel};
+        use std::num::NonZeroUsize;
+        let workers = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+
+        run_parallel(
+            unused_seed,
+            matches,
+            ParallelConfig::new(workers, NonZeroUsize::MAX),
+            || Ok::<_, Infallible>(()),
+            |(), candidate, context| play(candidate, context),
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[cfg(not(feature = "parallel"))]
+    {
+        simul::experiment::run_serial(unused_seed, matches, play)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+}
 
 /// Runs the luck-chance sweep for one ruleset and prints win percentages.
 fn run_sweep(
@@ -149,13 +186,14 @@ fn run_sweep(
     println!("luck_chance\tbetter_player_win_percent");
 
     for pct in [0.00, 0.20, 0.40, 0.50] {
-        let mut alice_wins = 0_u32;
-        for seed in 0..MATCHES {
+        let records = play_matches(|seed| {
             let starting_player = usize::from(seed % 2 == 1);
-            if simulate_match(rules, alice_dist, john_dist, pct, starting_player, seed) {
-                alice_wins += 1;
-            }
-        }
+            simulate_match(rules, alice_dist, john_dist, pct, starting_player, seed)
+        });
+        let alice_wins = records
+            .iter()
+            .filter(|record| record.result == Ok(true))
+            .count();
 
         println!(
             "{}\t{}",
