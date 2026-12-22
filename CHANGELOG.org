@@ -1,5 +1,39 @@
 #+title: Changelog
 
+* Unreleased
+Speed only: every result, random draw, trace, and public signature is
+unchanged. Figures are cycles on an Apple M2 Max.
+
+** DONE Wake sleeping agents from a timing wheel
+Simulations with many sleeping agents no longer sift a heap for every sleep
+and wake-up. With irregular sleeps below 100 ticks, an event costs 64% fewer
+cycles at 1,000 agents and 57% fewer at 100,000; =sim/sleepers_4096= takes 66%
+fewer.
+
+** DONE Skip idle agents in simulations above 16 agents
+The schedule of ready agents previously needed more than 64. A queueing
+network of 30-60 mostly idle agents takes 25-57% fewer cycles per event. With
+about a fifth of the agents active in every tick, the engine's own share of an
+event grows by about 12 cycles.
+
+** DONE Hold delayed messages in place
+A message sent with =send_after= is written once and read once instead of being
+copied about six times, and cancelling a timer takes constant time.
+=sim/timer_rpc_10k= takes 62% fewer cycles and the retry-storm example 27%
+fewer. =Simulation::in_flight= sorts when first advanced; its length stays
+constant-time.
+
+** DONE Compute random streams eight blocks at a time on aarch64
+An agent that draws at even intervals gets its next streams computed together,
+which halves the cost of a tick with one draw. Streams longer than 16 =u64=s
+draw 22% faster in =exp/monte_carlo_64x4096=. Other architectures draw as
+before.
+
+** DONE Build short simulations with less contention
+Threads that build simulations no longer share a counter, and small simulations
+reserve a queue only for agents that receive messages. Twelve threads running
+20-tick simulations finish them 25% faster.
+
 * 0.7.0 (2026-12-12)
 A breaking release building with the Rust 2024 edition (MSRV remains 1.85).
 Breaking API changes: =AgentMode::AsleepUntil(t)= becomes

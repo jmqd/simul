@@ -28,3 +28,27 @@
   rejected; a const assertion keeps `Message<()>` at 32 bytes.
 - The two 10k-tick pair workloads have bimodal minima that differ by 2-4%
   between runs of one binary; compare them over 9 or more rounds.
+- The CEM and annealing workloads draw from `rand`'s `StdRng`. Adding an
+  unrelated workload to the bench can flip whether it is inlined there, which
+  moves them by 2-8% of instructions; rebuild the base with the same bench
+  file before blaming the library.
+- One `ChaCha12` block computed alone takes about 180 cycles on an M2 Max and
+  eight at once about 450, as long as `chacha20`'s batch of four. The same
+  eight-lane loops in safe Rust took 740 or more, because LLVM moved the state
+  through memory; hence the NEON intrinsics in `src/experiment/chacha.rs`.
+- Computing streams ahead costs half a kilobyte per agent. It halves the cost
+  of a draw up to 10,000 agents, but at 100,000 the blocks fall out of cache
+  and a draw gets up to 30% slower, so larger simulations do not look ahead.
+- Visiting every agent beats skipping idle ones once about a third run in a
+  tick, at any size from 20 to 20,000 agents. Switch points closer together
+  made small simulations rebuild their schedule on chance alone, at up to
+  1.7 times the cost of either way of visiting.
+- Looking for the next event right after a busy tick, to save the quiet tick
+  that follows, gained nothing: scanning a few agents twice is as cheap.
+- Handing parallel workers chunks that shrink towards the end of a batch
+  changed wall time by 2-4%, within the noise, for trials of 1 us to 1 ms.
+- A two-agent simulation makes about nine allocations, most of them names and
+  boxed agents that callers pass in, and macOS's allocator slows down
+  threefold with 12 threads. Programs that run many short simulations should
+  try another global allocator: on one thread, mimalloc took 40% of the cycles
+  off a 2-tick simulation and 14% off a 20-tick one.

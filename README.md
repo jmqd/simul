@@ -288,11 +288,12 @@ the tick from which its queue depth changed, and the new depth.
 With `Halt::AtTime` or `Halt::Never` and no asleep-cycle metric, the engine
 jumps over ticks in which no agent can act, to the next wake-up, delayed
 arrival, or the halt time; `Halt::when` predicates see every tick, so they keep
-every tick. Simulations with more than 64 agents use an ordered ready bitmap
-and wake heap during sparse phases, switching to dense scans as activity rises.
-Smaller simulations, and runs that combine the asleep-cycle metric with a
-`Halt::when` predicate, keep dense scans. Callback order, end-of-tick delivery,
-and halt checks match dense scans either way.
+every tick. Simulations with more than 16 agents use an ordered ready bitmap
+and a timing wheel of wake-ups while less than about a third of the agents are
+active, and scan every agent when more are. Smaller simulations, and runs that
+combine the asleep-cycle metric with a `Halt::when` predicate, keep dense scans.
+Callback order, end-of-tick delivery, and halt checks match dense scans either
+way.
 
 ## Typed experiments
 
