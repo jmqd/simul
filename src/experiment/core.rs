@@ -1,7 +1,8 @@
 //! Engine-independent deterministic experiment execution and reduction.
 
 use super::chacha::{
-    BLOCK_WORDS, Block, BlockPosition, WIDE_BLOCKS, chacha12_block, chacha12_blocks,
+    BLOCK_WORDS, Block, BlockPosition, Step, WIDE_BLOCKS, WIDE_BLOCKS_ARE_CHEAP, chacha12_block,
+    chacha12_blocks,
 };
 use chacha20::ChaCha12Rng;
 use rand::SeedableRng;
@@ -538,9 +539,10 @@ impl Clone for TrialRng {
         Self(match &self.0 {
             Keystream::Start(position) => Keystream::Start(*position),
             Keystream::Single(single) => Keystream::Single(*single),
-            Keystream::Rest(rng) => {
-                Keystream::Rest(ChaCha12Rng::deserialize_state(&rng.serialize_state()))
-            }
+            Keystream::Wide(wide) => Keystream::Wide(wide.clone()),
+            Keystream::Rest(rng) => Keystream::Rest(Box::new(ChaCha12Rng::deserialize_state(
+                &rng.serialize_state(),
+            ))),
         })
     }
 }
@@ -555,20 +557,24 @@ impl fmt::Debug for TrialRng {
 /// [`ChaCha12Rng`] consumes them.
 ///
 /// Most streams are dropped after a few draws, so their first blocks are
-/// computed one at a time instead of in `ChaCha12Rng`'s four-block batches.
-/// A stream that outlives them continues in `ChaCha12Rng` from the next block.
+/// computed one at a time instead of in batches. A stream that outlives them
+/// continues in batches from the next block: eight blocks where that is
+/// cheap, and `ChaCha12Rng`'s four elsewhere. Batches are boxed because short
+/// streams, which are moved by value, would otherwise carry their size.
 enum Keystream {
     /// Positioned at a block that has not been computed yet.
     Start(BlockPosition),
     /// Reading a block computed alone.
     Single(SingleBlock),
-    /// Past the blocks computed alone.
-    Rest(ChaCha12Rng),
+    /// Past the blocks computed alone, reading [`WIDE_BLOCKS`] at a time.
+    Wide(Box<WideBuffer>),
+    /// Past the blocks computed alone, where wide batches are not cheap.
+    Rest(Box<ChaCha12Rng>),
 }
 
-/// Blocks a stream computes one at a time before it switches to four-block
-/// batches. On Apple M2 one block alone takes about half the cycles of a
-/// batch, so two alone cost no more than the batch they replace.
+/// Blocks a stream computes one at a time before it switches to batches. On
+/// Apple M2 one block alone takes about 40% of the cycles of a batch, so two
+/// alone cost less than the batch they replace.
 const SINGLE_BLOCKS: u8 = 2;
 
 /// A block computed alone, and how far it has been read.
@@ -584,17 +590,67 @@ struct SingleBlock {
     computed: u8,
 }
 
+/// Consecutive blocks computed together, and how far they have been read.
+#[derive(Clone, Copy)]
+struct WideBuffer {
+    /// Where the next batch starts.
+    following: BlockPosition,
+    /// The blocks.
+    blocks: [Block; WIDE_BLOCKS],
+    /// The next unread word.
+    next: usize,
+}
+
+impl WideBuffer {
+    /// Computes the batch that starts at `position`.
+    fn new(position: BlockPosition) -> Self {
+        let mut wide = Self {
+            following: position,
+            blocks: [[0; BLOCK_WORDS]; WIDE_BLOCKS],
+            next: 0,
+        };
+        wide.refill();
+
+        wide
+    }
+
+    /// Replaces the blocks with the batch that follows them.
+    fn refill(&mut self) {
+        chacha12_blocks(self.following, Step::Block, &mut self.blocks);
+        self.following.block = self.following.block.wrapping_add(WIDE_BLOCKS as u64);
+        self.next = 0;
+    }
+}
+
 impl Keystream {
+    /// Returns the words computed so far and the index of the first unread
+    /// one, or `None` at the start and when [`ChaCha12Rng`] holds them.
+    #[inline]
+    fn computed(&mut self) -> Option<(&[u32], &mut usize)> {
+        match self {
+            Self::Single(single) => Some((&single.words, &mut single.next)),
+            Self::Wide(wide) => Some((wide.blocks.as_flattened(), &mut wide.next)),
+            Self::Start(_) | Self::Rest(_) => None,
+        }
+    }
+
+    /// Returns the next `N` words if all of them are computed already.
+    #[inline]
+    fn take<const N: usize>(&mut self) -> Option<[u32; N]> {
+        let (words, next) = self.computed()?;
+        let taken = *words.get(*next..)?.first_chunk()?;
+        *next += N;
+
+        Some(taken)
+    }
+
     /// Returns the next word, computing or leaving a block as needed.
     #[inline]
     fn next_word(&mut self) -> u32 {
-        if let Self::Single(single) = self {
-            if let Some(&word) = single.words.get(single.next) {
-                single.next += 1;
-                return word;
-            }
+        match self.take() {
+            Some([word]) => word,
+            None => self.next_word_slow(),
         }
-        self.next_word_slow()
     }
 
     /// Computes a block on the first draw, and moves past each block once
@@ -605,20 +661,16 @@ impl Keystream {
             return rand::Rng::next_u32(rng);
         }
         self.advance();
+
         self.next_word()
     }
 
-    /// Computes the first block, or moves past a block whose words are read.
+    /// Computes the first block, or moves past blocks whose words are read.
     fn advance(&mut self) {
-        let (position, computed) = match *self {
-            Self::Start(position) => (position, 0),
-            Self::Single(single) => (
-                BlockPosition {
-                    block: single.position.block.wrapping_add(1),
-                    ..single.position
-                },
-                single.computed,
-            ),
+        let (position, computed) = match self {
+            Self::Start(position) => (*position, 0),
+            Self::Single(single) => (single.position.after(Step::Block), single.computed),
+            Self::Wide(wide) => return wide.refill(),
             Self::Rest(_) => return,
         };
         *self = if computed < SINGLE_BLOCKS {
@@ -628,69 +680,87 @@ impl Keystream {
                 next: 0,
                 computed: computed + 1,
             })
+        } else if WIDE_BLOCKS_ARE_CHEAP {
+            Self::Wide(Box::new(WideBuffer::new(position)))
         } else {
             let mut rng = ChaCha12Rng::from_seed(position.key);
             rng.set_stream(position.stream);
             rng.set_word_pos(u128::from(position.block) * BLOCK_WORDS as u128);
-            Self::Rest(rng)
+            Self::Rest(Box::new(rng))
         };
     }
 
     /// Returns the next two words as a `u64`, low word first.
     #[inline]
     fn next_u64(&mut self) -> u64 {
+        match self.take() {
+            Some([low, high]) => (u64::from(high) << 32) | u64::from(low),
+            None => self.next_u64_slow(),
+        }
+    }
+
+    /// Returns the next two words when a block ends before or between them.
+    #[cold]
+    fn next_u64_slow(&mut self) -> u64 {
         if let Self::Rest(rng) = self {
             return rand::Rng::next_u64(rng);
         }
-        let low = self.next_word();
-        let high = self.next_word();
-        (u64::from(high) << 32) | u64::from(low)
+
+        let last = self.take();
+        self.advance();
+
+        if let Some([low]) = last {
+            return (u64::from(self.next_word()) << 32) | u64::from(low);
+        }
+
+        self.next_u64()
     }
 
     /// Fills `destination` from whole words in order; a final partial word's
     /// unused bytes are discarded.
-    fn fill_bytes(&mut self, destination: &mut [u8]) {
-        if destination.is_empty() {
-            return;
-        }
-        if let Self::Start(_) = self {
-            self.advance();
-        }
-        let mut filled = 0;
-        while let Self::Single(single) = self {
-            for word in &single.words[single.next..] {
-                let rest = &mut destination[filled..];
-                let take = rest.len().min(4);
-                if take == 0 {
-                    break;
+    fn fill_bytes(&mut self, mut destination: &mut [u8]) {
+        while !destination.is_empty() {
+            if let Self::Rest(rng) = self {
+                return rand::Rng::fill_bytes(rng, destination);
+            }
+
+            let filled = self.computed().map_or(0, |(words, next)| {
+                let words = &words[*next..];
+
+                for (bytes, word) in destination.chunks_mut(4).zip(words) {
+                    bytes.copy_from_slice(&word.to_le_bytes()[..bytes.len()]);
                 }
-                rest[..take].copy_from_slice(&word.to_le_bytes()[..take]);
-                filled += take;
-                single.next += 1;
+
+                let used = words.len().min(destination.len().div_ceil(4));
+                *next += used;
+
+                destination.len().min(4 * used)
+            });
+
+            if filled == 0 {
+                self.advance();
             }
-            if filled == destination.len() {
-                return;
-            }
-            self.advance();
-        }
-        if let Self::Rest(rng) = self {
-            rand::Rng::fill_bytes(rng, &mut destination[filled..]);
+
+            destination = &mut destination[filled..];
         }
     }
 }
 
 impl TrialRng {
     /// Returns the next uniformly distributed `u64` from the stream.
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
         self.0.next_u64()
     }
 
     /// Returns a uniform value in the half-open interval `[0, 1)`.
+    #[inline]
     pub fn uniform_f64(&mut self) -> f64 {
         ((self.next_u64() >> 11) as f64) * U64_TO_UNIT_F64
     }
 
     /// Fills bytes from the stream.
+    #[inline]
     pub fn fill_bytes(&mut self, destination: &mut [u8]) {
         self.0.fill_bytes(destination);
     }
@@ -744,7 +814,7 @@ impl AgentStreams {
             stream: tick,
             block: 0,
         };
-        chacha12_blocks(first, gap, blocks);
+        chacha12_blocks(first, Step::Streams(gap), blocks);
     }
 
     /// Returns `self.rng(tick, 0)`, given its first block's `words`.

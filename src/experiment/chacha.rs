@@ -33,7 +33,31 @@ pub(crate) struct BlockPosition {
     pub(crate) block: u64,
 }
 
+/// The distance between two blocks of one key.
+#[derive(Clone, Copy)]
+pub(crate) enum Step {
+    /// The next block of the same stream.
+    Block,
+    /// The same block of the stream this many numbers later.
+    Streams(u64),
+}
+
 impl BlockPosition {
+    /// Returns the position one `step` later, wrapping.
+    #[inline]
+    pub(crate) const fn after(self, step: Step) -> Self {
+        match step {
+            Step::Block => Self {
+                block: self.block.wrapping_add(1),
+                ..self
+            },
+            Step::Streams(count) => Self {
+                stream: self.stream.wrapping_add(count),
+                ..self
+            },
+        }
+    }
+
     /// Returns the cipher's input in the layout of `chacha20`'s RNG: a 64-bit
     /// block counter in words 12-13 and a 64-bit stream in words 14-15.
     #[inline]
@@ -97,15 +121,14 @@ const fn quarter_round(state: &mut Block, a: usize, b: usize, c: usize, d: usize
     state[b] = (state[b] ^ state[c]).rotate_left(7);
 }
 
-/// Fills `blocks` with the first blocks of one key's streams numbered
-/// `first.stream`, `first.stream + step`, and so on, wrapping.
+/// Fills `blocks` with the blocks at `first`, one `step` after it, and so on.
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-pub(crate) fn chacha12_blocks(first: BlockPosition, step: u64, blocks: &mut [Block; WIDE_BLOCKS]) {
+pub(crate) fn chacha12_blocks(first: BlockPosition, step: Step, blocks: &mut [Block; WIDE_BLOCKS]) {
     let mut position = first;
 
     for block in blocks {
         *block = chacha12_block(position);
-        position.stream = position.stream.wrapping_add(step);
+        position = position.after(step);
     }
 }
 
@@ -116,7 +139,7 @@ pub(crate) use neon::chacha12_blocks;
 /// lanes compile to scalar code that takes 60% longer or more.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
-    use super::{BLOCK_WORDS, Block, BlockPosition, COLUMNS, DIAGONALS, WIDE_BLOCKS, halves};
+    use super::{BLOCK_WORDS, Block, BlockPosition, COLUMNS, DIAGONALS, Step, WIDE_BLOCKS, halves};
     use std::arch::aarch64::{
         uint32x4_t, vaddq_u32, vdupq_n_u32, veorq_u32, vld1q_u8, vld1q_u32, vqtbl1q_u8,
         vreinterpretq_u8_u32, vreinterpretq_u16_u32, vreinterpretq_u32_u8, vreinterpretq_u32_u16,
@@ -254,34 +277,39 @@ mod neon {
         }
     }
 
-    /// Fills `blocks` with the first blocks of one key's streams numbered
-    /// `first.stream`, `first.stream + step`, and so on, wrapping.
+    /// Fills `blocks` with the blocks at `first`, one `step` after it, and so
+    /// on.
     #[inline(never)]
     pub(crate) fn chacha12_blocks(
         first: BlockPosition,
-        step: u64,
+        step: Step,
         blocks: &mut [Block; WIDE_BLOCKS],
     ) {
-        let mut low = [[0; LANES]; GROUPS];
-        let mut high = [[0; LANES]; GROUPS];
-        let mut stream = first.stream;
+        // Words 12-15 of each block; the others are the same for all.
+        let mut varying = [[[0; LANES]; 4]; GROUPS];
+        let mut position = first;
 
-        for (low, high) in low.iter_mut().zip(&mut high) {
-            for (low, high) in low.iter_mut().zip(high) {
-                [*low, *high] = halves(stream);
-                stream = stream.wrapping_add(step);
+        for group in &mut varying {
+            for lane in 0..LANES {
+                let [block_low, block_high] = halves(position.block);
+                let [stream_low, stream_high] = halves(position.stream);
+                group[0][lane] = block_low;
+                group[1][lane] = block_high;
+                group[2][lane] = stream_low;
+                group[3][lane] = stream_high;
+                position = position.after(step);
             }
         }
 
         let words = first.input();
         let input: [[Lanes; BLOCK_WORDS]; GROUPS] = std::array::from_fn(|group| {
-            std::array::from_fn(|word| match word {
-                14 => Lanes::load(low[group]),
-                15 => Lanes::load(high[group]),
-                _ => Lanes::splat(words[word]),
+            std::array::from_fn(|word| {
+                word.checked_sub(12).map_or_else(
+                    || Lanes::splat(words[word]),
+                    |varied| Lanes::load(varying[group][varied]),
+                )
             })
         });
-
         let mut state = input;
 
         for _ in 0..6 {
@@ -316,23 +344,20 @@ mod tests {
     #[test]
     fn eight_blocks_equal_the_same_blocks_computed_alone() {
         let key = std::array::from_fn(|index| u8::try_from(index * 7).unwrap_or(u8::MAX));
+        let near_carry = u64::from(u32::MAX) - 2;
 
-        for (stream, step) in [
-            (0, 1),
-            (17, 3),
-            (u64::from(u32::MAX) - 2, 1),
-            (u64::MAX - 3, 1),
-            (5, 1 << 40),
-        ] {
-            for block in [0, 3 << 32] {
-                let first = BlockPosition { key, stream, block };
-                let mut position = first;
-                let mut blocks = [[0; BLOCK_WORDS]; WIDE_BLOCKS];
-                chacha12_blocks(first, step, &mut blocks);
+        for stream in [0, 17, near_carry, u64::MAX - 3] {
+            for block in [0, 3 << 32, near_carry, u64::MAX - 3] {
+                for step in [Step::Block, Step::Streams(1), Step::Streams(3 << 31)] {
+                    let mut position = BlockPosition { key, stream, block };
+                    let mut blocks = [[0; BLOCK_WORDS]; WIDE_BLOCKS];
+                    chacha12_blocks(position, step, &mut blocks);
 
-                for wide in blocks {
-                    assert_eq!(chacha12_block(position), wide, "stream {}", position.stream);
-                    position.stream = position.stream.wrapping_add(step);
+                    for wide in blocks {
+                        let BlockPosition { stream, block, .. } = position;
+                        assert_eq!(chacha12_block(position), wide, "{stream} {block}");
+                        position = position.after(step);
+                    }
                 }
             }
         }
