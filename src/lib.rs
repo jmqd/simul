@@ -96,6 +96,7 @@
 pub mod agent;
 /// Deterministic engine-independent experiment, reduction, and search APIs.
 pub mod experiment;
+mod in_flight;
 /// Messages that agents send each other.
 pub mod message;
 /// Structured simulation tracing and JSONL / Perfetto Chrome Trace export.
@@ -120,7 +121,7 @@ use message::Message;
 use trace::{SimulationTrace, TraceEventKind, TraceRecorder, debug_format_payload};
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BinaryHeap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -213,20 +214,14 @@ pub struct Simulation<M = ()> {
     /// the layout and its token; every constructed simulation gets a new one.
     layout: u64,
 
-    /// Lazily derived stream roots and delayed-message send sequence.
-    tick_state: TickState,
+    /// Lazily derived stream roots and delayed messages.
+    tick_state: TickState<M>,
 
     /// The reason given by the interrupt that ended the latest run, if any.
     halt_reason: Option<String>,
 
     /// The agent and tag from the latest [`AgentContext::yield_control`], if paused at a yield.
     yield_point: Option<(AgentId, String)>,
-
-    /// Messages sent with a delay, keyed by arrival tick and then send order.
-    in_flight: BTreeMap<(DiscreteTime, u64), Message<M>>,
-
-    /// Earliest arrival tick in `in_flight`, or `DiscreteTime::MAX` when empty.
-    next_arrival: DiscreteTime,
 
     /// How messages with unknown or out-of-range destinations are handled.
     unknown_destination_policy: UnknownDestinationPolicy,
@@ -483,8 +478,8 @@ struct Tick<'a, M> {
     asleep_cycles_metric: bool,
     /// Commands issued during the tick, applied at its end.
     commands: &'a mut CommandBuffer<M>,
-    /// Lazily derived stream roots and delayed-message send sequence.
-    state: &'a mut TickState,
+    /// Lazily derived stream roots and delayed messages.
+    state: &'a mut TickState<M>,
     /// Active structured trace sink, if tracing is enabled.
     trace: Option<&'a mut SimulationTrace>,
 }
@@ -881,6 +876,30 @@ fn push_trace_consumed<M>(
     );
 }
 
+/// Appends a [`TraceEventKind::MessageSent`] event when tracing is active.
+#[cold]
+#[inline(never)]
+fn record_trace_sent<M>(
+    trace: &mut Option<TraceRecorder<M>>,
+    time: DiscreteTime,
+    handle: usize,
+    message: &Message<M>,
+    arrival: DiscreteTime,
+) {
+    if let Some(recorder) = trace.as_mut().filter(|recorder| recorder.enabled) {
+        let payload = recorder.format(&message.payload);
+        recorder.trace.push(
+            time,
+            AgentId::from_handle(handle),
+            TraceEventKind::MessageSent {
+                destination: message.destination,
+                arrival,
+                payload,
+            },
+        );
+    }
+}
+
 /// Returns the first agent in issue order that cancelled `timer` this tick,
 /// given cancellations stably sorted by timer.
 fn canceller_of(cancelled: &[(TimerId, AgentId)], timer: TimerId) -> Option<AgentId> {
@@ -1219,8 +1238,6 @@ impl<M> Simulation<M> {
             tick_state: TickState::new(parameters.seed),
             halt_reason: None,
             yield_point: None,
-            in_flight: BTreeMap::new(),
-            next_arrival: DiscreteTime::MAX,
             unknown_destination_policy: parameters.unknown_destination_policy,
             unknown_destination_count: 0,
             trace,
@@ -1327,32 +1344,21 @@ impl<M> Simulation<M> {
     /// arrived yet, in arrival order (then send order). A run that halts leaves
     /// them in flight, and the next run delivers them.
     pub fn in_flight(&self) -> impl ExactSizeIterator<Item = &Message<M>> + DoubleEndedIterator {
-        self.in_flight.values()
+        self.tick_state.in_flight.iter()
     }
 
     /// Cancels a pending delayed message scheduled with
     /// [`AgentContext::send_after`], returning `true` if it was still in flight
     /// and removed.
     pub fn cancel_timer(&mut self, timer: TimerId) -> bool {
-        let removed = self
-            .in_flight
-            .remove(&(timer.arrival, timer.sequence))
-            .is_some();
-        if removed && timer.arrival == self.next_arrival {
-            self.next_arrival = self
-                .in_flight
-                .first_key_value()
-                .map_or(DiscreteTime::MAX, |(key, _)| key.0);
-        }
-        removed
+        self.tick_state.in_flight.cancel(timer)
     }
 
     /// Returns whether `timer` is currently pending delivery in
     /// [`Self::in_flight`].
     #[must_use]
     pub fn is_timer_pending(&self, timer: TimerId) -> bool {
-        self.in_flight
-            .contains_key(&(timer.arrival, timer.sequence))
+        self.tick_state.in_flight.contains(timer)
     }
 
     /// Returns the policy applied to messages addressed to an unknown agent
@@ -1704,7 +1710,8 @@ impl<M> Simulation<M> {
             Scheduler::Sparse(active) => active.next_event(self.time),
             Scheduler::Dense | Scheduler::DenseOnly => self.next_event_dense(self.time),
         };
-        let next_arrival = (!self.in_flight.is_empty()).then_some(self.next_arrival);
+        let in_flight = &self.tick_state.in_flight;
+        let next_arrival = (!in_flight.is_empty()).then(|| in_flight.next_arrival());
         next_agent.into_iter().chain(next_arrival).min()
     }
 
@@ -1723,7 +1730,7 @@ impl<M> Simulation<M> {
             AfterQuietTick::JumpTo(target) => {
                 self.time = self.time.max(target);
 
-                if self.next_arrival <= self.time {
+                if self.tick_state.in_flight.next_arrival() <= self.time {
                     self.deliver_due(self.time, scheduler.sparse_mut());
                 }
             }
@@ -1931,9 +1938,10 @@ impl<M> Simulation<M> {
         if !command_buffer.specials.is_empty() {
             return self.process_command_buffer_with_specials(command_buffer, schedule, next_time);
         }
+
         // Delayed messages arriving next tick were sent in earlier ticks, so
         // they arrive ahead of this tick's sends.
-        if self.next_arrival <= next_time {
+        if self.tick_state.in_flight.next_arrival() <= next_time {
             self.deliver_due(next_time, schedule.as_deref_mut());
         }
         if command_buffer.sends.is_empty() {
@@ -1945,9 +1953,10 @@ impl<M> Simulation<M> {
         for send in command_buffer.sends.drain(..) {
             let message = Message::sent(time, send.sender, send.destination, send.payload);
             let handle = send.sender.index();
-            self.record_produced(handle, &message);
+            self.agents[handle].record_produced(&message);
+
             if trace_active {
-                self.record_trace_sent(handle, &message, next_time);
+                record_trace_sent(&mut self.trace, time, handle, &message, next_time);
             }
             if let Some(destination) = message.destination {
                 self.deliver(
@@ -1978,9 +1987,10 @@ impl<M> Simulation<M> {
     ) {
         let message = Message::sent(time, send.sender, send.destination, send.payload);
         let handle = send.sender.index();
-        self.record_produced(handle, &message);
+        self.agents[handle].record_produced(&message);
+
         if trace_active {
-            self.record_trace_sent(handle, &message, next_time);
+            record_trace_sent(&mut self.trace, time, handle, &message, next_time);
         }
         if let Some(destination) = message.destination {
             self.deliver(destination, message, schedule, next_time, trace_active);
@@ -2005,7 +2015,8 @@ impl<M> Simulation<M> {
         } else {
             Vec::new()
         };
-        if self.next_arrival <= next_time {
+
+        if self.tick_state.in_flight.next_arrival() <= next_time {
             self.deliver_due(next_time, schedule.as_deref_mut());
         }
         let time = self.time;
@@ -2030,16 +2041,14 @@ impl<M> Simulation<M> {
                 sent_so_far += 1;
             }
             match special {
-                SpecialCommand::SendDelayed {
-                    sender,
-                    timer,
-                    message,
-                } => {
+                SpecialCommand::SendDelayed { sender, timer } => {
                     let handle = sender.index();
                     if timer.arrival == next_time {
-                        self.record_produced(handle, &message);
+                        let message = self.tick_state.in_flight.release(timer);
+                        self.agents[handle].record_produced(&message);
+
                         if trace_active {
-                            self.record_trace_sent(handle, &message, next_time);
+                            record_trace_sent(&mut self.trace, time, handle, &message, next_time);
                         }
                         if let Some(canceller) = canceller_of(&cancelled_next_tick, timer) {
                             if trace_active {
@@ -2057,9 +2066,7 @@ impl<M> Simulation<M> {
                         } else if let Some(reason) = self.handle_unknown_destination(handle, time) {
                             interrupt.get_or_insert(reason);
                         }
-                    } else if let Some(reason) =
-                        self.hold_delayed(handle, timer, message, next_time)
-                    {
+                    } else if let Some(reason) = self.hold_delayed(handle, timer, next_time) {
                         interrupt.get_or_insert(reason);
                     }
                 }
@@ -2108,25 +2115,8 @@ impl<M> Simulation<M> {
         self.trace.as_ref().is_some_and(|recorder| recorder.enabled)
     }
 
-    /// Appends a [`TraceEventKind::MessageSent`] event when tracing is active.
-    #[cold]
-    #[inline(never)]
-    fn record_trace_sent(&mut self, handle: usize, message: &Message<M>, arrival: DiscreteTime) {
-        if let Some(recorder) = self.trace.as_mut().filter(|r| r.enabled) {
-            let payload = recorder.format(&message.payload);
-            recorder.trace.push(
-                self.time,
-                AgentId::from_handle(handle),
-                TraceEventKind::MessageSent {
-                    destination: message.destination,
-                    arrival,
-                    payload,
-                },
-            );
-        }
-    }
-
-    /// Appends a [`TraceEventKind::MessageDelivered`] event when tracing is active.
+    /// Appends a [`TraceEventKind::MessageDelivered`] event when tracing is
+    /// active.
     #[cold]
     #[inline(never)]
     fn record_trace_delivered(
@@ -2191,7 +2181,7 @@ impl<M> Simulation<M> {
     #[inline(never)]
     fn cancel_due_timers(
         &mut self,
-        specials: &[(usize, SpecialCommand<M>)],
+        specials: &[(usize, SpecialCommand)],
         next_time: DiscreteTime,
     ) -> Vec<(TimerId, AgentId)> {
         let mut cancelled_next_tick = Vec::new();
@@ -2212,44 +2202,30 @@ impl<M> Simulation<M> {
         cancelled_next_tick
     }
 
-    /// Counts a delayed message as sent by the agent at `handle` and holds it
-    /// until it arrives. Kept out of line so that it does not crowd the tick
-    /// loop, which most simulations run without delayed sends.
+    /// Counts a delayed message as sent by the agent at `handle` and puts it in
+    /// flight until it arrives. Kept out of line so that it does not crowd the
+    /// tick loop, which most simulations run without delayed sends.
     #[inline(never)]
     fn hold_delayed(
         &mut self,
         handle: usize,
         timer: TimerId,
-        message: Message<M>,
         next_time: DiscreteTime,
     ) -> Option<String> {
-        self.record_produced(handle, &message);
-        if self.trace_active() {
-            self.record_trace_sent(handle, &message, timer.arrival);
+        let trace_active = self.trace_active();
+        let in_flight = &mut self.tick_state.in_flight;
+        let message = in_flight.reserved(timer);
+        self.agents[handle].record_produced(message);
+
+        if trace_active {
+            record_trace_sent(&mut self.trace, self.time, handle, message, timer.arrival);
         }
         if message.destination.is_some() {
-            debug_assert!(
-                message.queued_time >= next_time,
-                "a delayed message arrives after the next tick"
-            );
-            debug_assert_eq!(timer.arrival, message.queued_time + 1);
-            self.in_flight
-                .insert((timer.arrival, timer.sequence), message);
-            self.next_arrival = self.next_arrival.min(timer.arrival);
+            in_flight.schedule(timer, next_time);
             None
         } else {
+            in_flight.release(timer);
             self.handle_unknown_destination(handle, self.time)
-        }
-    }
-
-    /// Counts a message as sent by the agent at `handle`, and records it when
-    /// history is on.
-    #[inline]
-    fn record_produced(&mut self, handle: usize, message: &Message<M>) {
-        let sender = &mut self.agents[handle];
-        sender.metadata.produced_count += 1;
-        if let Some(history) = &mut sender.history {
-            history.produced.push((history.copy)(message));
         }
     }
 
@@ -2286,11 +2262,8 @@ impl<M> Simulation<M> {
     #[inline(never)]
     fn deliver_due(&mut self, now: DiscreteTime, mut schedule: Option<&mut SparseSchedule>) {
         let trace_active = self.trace_active();
-        while let Some(entry) = self.in_flight.first_entry() {
-            if entry.key().0 > now {
-                break;
-            }
-            let message = entry.remove();
+
+        while let Some(message) = self.tick_state.in_flight.pop_due(now) {
             if let Some(destination) = message.destination {
                 self.deliver(
                     destination,
@@ -2301,10 +2274,6 @@ impl<M> Simulation<M> {
                 );
             }
         }
-        self.next_arrival = self
-            .in_flight
-            .first_key_value()
-            .map_or(DiscreteTime::MAX, |(key, _)| key.0);
     }
 
     /// Returns the first agent in construction order matching `predicate`, or

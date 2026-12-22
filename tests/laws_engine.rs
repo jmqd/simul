@@ -8,13 +8,14 @@ use chacha20::ChaCha8Rng;
 use rand::{RngExt as _, SeedableRng as _};
 use simul::agent::{
     Agent, AgentContext, AgentId, AgentInitializer, AgentMode, AgentOptions,
-    MessageProcessingStatus, QueueDepthChange, SimulationAgent, WakeMode, periodic_consumer,
-    periodic_producer,
+    MessageProcessingStatus, QueueDepthChange, SimulationAgent, TimerId, WakeMode,
+    periodic_consumer, periodic_producer,
 };
 use simul::experiment::MasterSeed;
 use simul::message::Message;
 use simul::{DiscreteTime, Halt, Simulation, SimulationMode};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -922,6 +923,127 @@ fn messages_are_conserved_and_delivered_in_issue_order() {
         mixed_arrival_ticks > 20,
         "cases must deliver delayed and ordinary messages in one tick"
     );
+}
+
+/// Sends itself numbered messages after random delays, cancels some of them,
+/// and checks every delivery against an ordered map of those still pending.
+#[derive(Clone, Debug)]
+struct SelfTimers {
+    longest_delay: DiscreteTime,
+    /// Pending messages by arrival tick and then send number.
+    pending: BTreeMap<(DiscreteTime, u64), TimerId>,
+    /// Every timer ever returned, most of them delivered or cancelled.
+    timers: Vec<((DiscreteTime, u64), TimerId)>,
+    delivered: u64,
+    cancelled: u64,
+}
+
+impl Agent<u64> for SelfTimers {
+    fn on_message(&mut self, ctx: &mut AgentContext<'_, u64>, message: &Message<u64>) {
+        let arrival = message.queued_time + 1;
+        let expected = self.pending.pop_first().map(|(key, _)| key);
+        assert_eq!(expected, Some((arrival, message.payload)));
+        assert!(arrival <= ctx.time());
+        self.delivered += 1;
+    }
+
+    fn on_tick(&mut self, ctx: &mut AgentContext<'_, u64>) {
+        let now = ctx.time();
+        let next = self.pending.keys().next();
+        assert!(
+            next.is_none_or(|&(arrival, _)| arrival > now),
+            "late at {now}"
+        );
+        let mut rng = ctx.rng();
+
+        for _ in 0..rng.next_u64() % 4 {
+            let delay = 1 + rng.next_u64() % self.longest_delay;
+            let number = self.timers.len() as u64;
+            let timer = ctx.send_after(delay, ctx.id(), number);
+            assert_eq!(now + delay, timer.arrival());
+            self.pending.insert((now + delay, number), timer);
+            self.timers.push(((now + delay, number), timer));
+        }
+
+        if !self.timers.is_empty() && rng.next_u64() % 2 == 0 {
+            // Half the picks are recent, so most of those are still pending.
+            let recent = if rng.next_u64() % 2 == 0 { 8 } else { u64::MAX };
+            let count = self.timers.len() as u64;
+            let back = 1 + rng.next_u64() % count.min(recent);
+            let (key, timer) = usize::try_from(count - back)
+                .map_or_else(|_| self.timers[0], |index| self.timers[index]);
+            ctx.cancel_timer(timer);
+            self.cancelled += u64::from(self.pending.remove(&key).is_some());
+        }
+
+        if rng.next_u64() % 4 == 0 {
+            // Short enough that dozens of messages stay pending at once.
+            ctx.sleep_for(rng.next_u64() % (2 + self.longest_delay.div_euclid(16)));
+        }
+    }
+}
+
+#[test]
+fn delayed_messages_arrive_in_order_unless_cancelled() {
+    let timers = |simulation: &Simulation<u64>| {
+        simulation.agents()[0]
+            .downcast_ref::<SelfTimers>()
+            .cloned()
+            .unwrap_or_else(|| panic!("the only agent sends itself timers"))
+    };
+    let mut delivered = 0;
+    let mut cancelled = 0;
+
+    for seed in 0..60_u8 {
+        // Delays from a few ticks to far beyond any that share storage.
+        let longest_delay = [3, 60, 300, 4_000, 50_000][usize::from(seed % 5)];
+        let agent = SelfTimers {
+            longest_delay,
+            pending: BTreeMap::new(),
+            timers: Vec::new(),
+            delivered: 0,
+            cancelled: 0,
+        };
+        let start = u64::from(seed) * 977;
+        let end = start + 2_000 + 20 * longest_delay;
+        let mut simulation = Simulation::builder(Halt::AtTime(end))
+            .starting_time(start)
+            .seed(MasterSeed::from_u64(seed.into()))
+            .agent(AgentInitializer::proactive("timers", agent).drain_all_messages())
+            .build()
+            .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+        simulation.run_until(start + (end - start).div_euclid(3));
+
+        // The paused simulation lists, finds, and cancels what is pending.
+        let agent = timers(&simulation);
+        let queued = simulation.agents()[0].state.queue.len();
+        let mut expected: Vec<_> = agent.pending.keys().copied().skip(queued).collect();
+        let key = |message: &Message<u64>| (message.queued_time + 1, message.payload);
+        assert_eq!(expected.len(), simulation.in_flight().len(), "seed {seed}");
+        assert!(
+            simulation.in_flight().map(key).eq(expected.iter().copied()),
+            "seed {seed}"
+        );
+        expected.reverse();
+        assert!(simulation.in_flight().rev().map(key).eq(expected));
+        let mut emptied = simulation.clone();
+
+        for &(key, timer) in &agent.timers {
+            let in_flight = agent.pending.keys().skip(queued).any(|&other| other == key);
+            assert_eq!(in_flight, emptied.is_timer_pending(timer), "seed {seed}");
+            assert_eq!(in_flight, emptied.cancel_timer(timer), "seed {seed}");
+        }
+
+        assert_eq!(0, emptied.in_flight().len(), "seed {seed}");
+
+        simulation.run();
+        let agent = timers(&simulation);
+        delivered += agent.delivered;
+        cancelled += agent.cancelled;
+    }
+
+    assert!(delivered > 10_000, "cases must deliver delayed messages");
+    assert!(cancelled > 3_000, "cases must cancel pending messages");
 }
 
 #[test]

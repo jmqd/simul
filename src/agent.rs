@@ -1,4 +1,5 @@
 use crate::experiment::{AgentStreams, MasterSeed, SeedDeriver, TrialRng};
+use crate::in_flight::{InFlight, SlotId};
 use crate::{DiscreteTime, SimulationError, message::Message};
 use dyn_clone::DynClone;
 use rustc_hash::FxHasher;
@@ -132,6 +133,8 @@ pub struct TimerId {
     pub(crate) arrival: DiscreteTime,
     /// Monotonic sequence number in send order.
     pub(crate) sequence: u64,
+    /// Where the simulation holds the message, valid while `sequence` matches.
+    pub(crate) slot: SlotId,
 }
 
 impl TimerId {
@@ -330,6 +333,16 @@ impl<M> SimulationAgent<M> {
         })
     }
 
+    /// Counts a message this agent sent and records it when history is on.
+    #[inline]
+    pub(crate) fn record_produced(&mut self, message: &Message<M>) {
+        self.metadata.produced_count += 1;
+
+        if let Some(history) = &mut self.history {
+            history.produced.push((history.copy)(message));
+        }
+    }
+
     /// Counts a finished message and records it when history is on.
     pub(crate) fn record_consumed(&mut self, mut message: Message<M>, time: DiscreteTime) {
         self.metadata.consumed_count += 1;
@@ -406,16 +419,14 @@ pub(crate) struct PendingSend<M> {
 }
 
 /// Infrequent callback actions buffered separately from ordinary sends.
-pub(crate) enum SpecialCommand<M> {
+pub(crate) enum SpecialCommand {
     /// Record the message as produced and deliver it at `timer.arrival` unless
     /// cancelled first.
     SendDelayed {
         /// Identity of the sending agent.
         sender: AgentId,
-        /// Handle identifying this delayed message.
+        /// Handle of the message, reserved in [`TickState::in_flight`].
         timer: TimerId,
-        /// The delayed message to deliver on arrival.
-        message: Message<M>,
     },
     /// Cancel a pending delayed message if it has not been delivered yet.
     CancelTimer {
@@ -448,7 +459,7 @@ pub(crate) struct CommandBuffer<M> {
     pub(crate) sends: Vec<PendingSend<M>>,
     /// Infrequent commands paired with `sends.len()` at issue time so draining
     /// interleaves them in exact issue order.
-    pub(crate) specials: Vec<(usize, SpecialCommand<M>)>,
+    pub(crate) specials: Vec<(usize, SpecialCommand)>,
     /// Whether `specials` contains any [`SpecialCommand::CancelTimer`].
     pub(crate) has_cancellations: bool,
 }
@@ -476,7 +487,7 @@ impl<M> CommandBuffer<M> {
     /// Buffers an infrequent command out of line so ordinary send paths stay
     /// compact.
     #[inline(never)]
-    pub(crate) fn push_special(&mut self, command: SpecialCommand<M>) {
+    pub(crate) fn push_special(&mut self, command: SpecialCommand) {
         self.specials.push((self.sends.len(), command));
     }
 }
@@ -684,19 +695,19 @@ pub(crate) struct TickMeta<'a> {
 /// Mutable per-simulation state accessed infrequently by callbacks through
 /// [`AgentContext`].
 #[derive(Clone, Debug)]
-pub(crate) struct TickState {
+pub(crate) struct TickState<M> {
     /// Lazily derived stream roots for this simulation.
     pub(crate) agent_streams: AgentStreamCache,
-    /// Monotonic send-order sequence for delayed messages.
-    pub(crate) next_in_flight: u64,
+    /// Messages sent with a delay that have not arrived.
+    pub(crate) in_flight: InFlight<M>,
 }
 
-impl TickState {
+impl<M> TickState<M> {
     /// Creates initial tick state for `seed`.
     pub(crate) const fn new(seed: MasterSeed) -> Self {
         Self {
             agent_streams: AgentStreamCache::new(seed),
-            next_in_flight: 0,
+            in_flight: InFlight::new(),
         }
     }
 }
@@ -718,8 +729,8 @@ pub struct AgentContext<'a, M = ()> {
     /// Internal buffer for messages and halt requests.
     pub(crate) commands: &'a mut CommandBuffer<M>,
 
-    /// Mutable stream cache and delayed-message sequence counter.
-    pub(crate) tick_state: &'a mut TickState,
+    /// Mutable stream cache and delayed messages.
+    pub(crate) tick_state: &'a mut TickState<M>,
 
     /// The agent's mode and queue as of this callback.
     pub(crate) state: &'a AgentState<M>,
@@ -888,16 +899,15 @@ impl<'a, M> AgentContext<'a, M> {
         let Some(arrival) = self.meta.time.checked_add(delay) else {
             panic!("message arrival exceeds u64::MAX");
         };
-        let sequence = self.tick_state.next_in_flight;
-        self.tick_state.next_in_flight += 1;
-        let timer = TimerId { arrival, sequence };
+
         let destination = (target.index() < self.meta.agent_count).then_some(target);
         let message = Message::sent(arrival - 1, self.id, destination, payload);
+        let timer = self.tick_state.in_flight.reserve(message);
         self.commands.push_special(SpecialCommand::SendDelayed {
             sender: self.id,
             timer,
-            message,
         });
+
         timer
     }
 
