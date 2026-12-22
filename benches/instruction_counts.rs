@@ -70,6 +70,7 @@ const WORKLOADS: &[Workload] = &[
     workload("exp/run_serial_4096", 1, exp_run_serial),
     #[cfg(feature = "parallel")]
     workload("exp/run_parallel_4096", 1, exp_run_parallel),
+    workload("exp/monte_carlo_64x4096", 1, exp_monte_carlo),
     workload("exp/sample_bounded_512x8", 2, exp_sample_bounded),
     workload("exp/random_search_4096", 1, exp_random_search),
     workload("exp/cem_generation_24", 1_600, exp_cem_generation::<24>),
@@ -671,6 +672,25 @@ fn exp_run_serial() -> Fingerprint {
         Ok::<_, Infallible>(trial_score(offset, context))
     })
     .expect("unique trials");
+    summarize_trials(&records)
+}
+
+/// Replications that each draw thousands of values from one stream.
+fn exp_monte_carlo() -> Fingerprint {
+    let trials = FixedReplications::new(64, 7).trials(CandidateId::new(3), 4_096_u32);
+    let records = run_serial(SEED, trials, |&points, context| {
+        let mut rng = context.independent_rng(TrialStream::TrialNoise, "points");
+        let inside = (0..points)
+            .filter(|_| {
+                let (x, y) = (rng.uniform_f64(), rng.uniform_f64());
+                x.mul_add(x, y * y) < 1.0
+            })
+            .count();
+
+        Ok::<_, Infallible>(4.0 * inside as f64 / f64::from(points))
+    })
+    .expect("unique trials");
+
     summarize_trials(&records)
 }
 
