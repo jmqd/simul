@@ -925,6 +925,76 @@ fn messages_are_conserved_and_delivered_in_issue_order() {
     );
 }
 
+/// Sleeps for random spans and checks that it runs exactly when each one ends.
+#[derive(Clone, Debug)]
+struct Sleeper {
+    longest_sleep: DiscreteTime,
+    wakes_at: DiscreteTime,
+    naps: u64,
+}
+
+impl Agent for Sleeper {
+    fn on_tick(&mut self, ctx: &mut AgentContext<'_>) {
+        assert_eq!(self.wakes_at, ctx.time(), "{}", ctx.name());
+        let span = ctx.rng().next_u64() % self.longest_sleep;
+        ctx.sleep_for(span);
+        // A sleep of zero ticks also ends on the next tick.
+        self.wakes_at = ctx.time() + span.max(1);
+        self.naps += 1;
+    }
+}
+
+#[test]
+fn sleeping_agents_run_exactly_at_their_deadlines() {
+    let mut naps = 0;
+
+    for seed in 0..12_u8 {
+        // Busy runs with short sleeps, and long runs that skip most ticks.
+        let (horizon, longest_sleeps) = if seed % 2 == 0 {
+            (1_000, [2, 40, 300, 3_000])
+        } else {
+            (200_000, [3_000, 10_000, 50_000, 200_000])
+        };
+        let mut rng = ChaCha8Rng::seed_from_u64(seed.into());
+        let count = rng.random_range(65..=400);
+        let start = rng.random_range(0..5_000);
+        let agents = (0..count).map(|index| {
+            let longest_sleep = longest_sleeps[index % 4];
+            let wakes_at = start + rng.random_range(0..longest_sleep);
+            let sleeper = Sleeper {
+                longest_sleep,
+                wakes_at,
+                naps: 0,
+            };
+
+            AgentInitializer::proactive(format!("sleeper-{index}"), sleeper).asleep_until(wakes_at)
+        });
+        let mut simulation = Simulation::<()>::builder(Halt::AtTime(start + horizon))
+            .starting_time(start)
+            .seed(MasterSeed::from_u64(seed.into()))
+            .agents(agents)
+            .build()
+            .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+
+        // Every pause rebuilds the schedule from the agents' modes.
+        for pause in [1, 700, 90_000] {
+            simulation.run_until(start + pause);
+        }
+
+        simulation.run();
+
+        for agent in simulation.agents() {
+            let sleeper = agent
+                .downcast_ref::<Sleeper>()
+                .unwrap_or_else(|| panic!("every agent is a sleeper"));
+            assert!(sleeper.wakes_at >= simulation.time(), "{}", agent.name());
+            naps += sleeper.naps;
+        }
+    }
+
+    assert!(naps > 50_000, "agents must sleep many times");
+}
+
 /// Sends itself numbered messages after random delays, cancels some of them,
 /// and checks every delivery against an ordered map of those still pending.
 #[derive(Clone, Debug)]

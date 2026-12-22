@@ -12,6 +12,7 @@
 use crate::DiscreteTime;
 use crate::agent::TimerId;
 use crate::message::Message;
+use crate::wheel::OccupiedTicks;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU32;
@@ -20,12 +21,12 @@ use std::num::NonZeroU32;
 const MIN_BUCKETS: usize = 64;
 
 /// Most buckets a wheel grows to; longer delays always use the ordered map.
-const MAX_BUCKETS: usize = 4096;
+const MAX_BUCKETS: usize = 1 << 16;
 
-/// Messages the ordered map holds before the wheel grows to take longer
-/// delays. A few long timeouts are cheaper in the map than a larger wheel is
-/// to allocate, which matters to short simulations run by the thousand.
-const FAR_BEFORE_GROWTH: usize = 32;
+/// Buckets a wheel may grow to per message waiting in the ordered map. A few
+/// long timeouts are cheaper in the map than a larger wheel is to allocate,
+/// which matters to short simulations run by the thousand.
+const BUCKETS_PER_FAR_MESSAGE: usize = 128;
 
 /// Position of a message in [`InFlight::slots`], stored as `index + 1` so that
 /// `Option<SlotId>` takes four bytes.
@@ -102,8 +103,8 @@ pub(crate) struct InFlight<M> {
     /// Wheel buckets, a power of two of them, indexed by arrival tick modulo
     /// their count; empty until the first message is in flight.
     buckets: Vec<Bucket>,
-    /// One bit per bucket, set while the bucket holds a message.
-    occupied: Vec<u64>,
+    /// Which buckets hold a message.
+    occupied: OccupiedTicks,
     /// Slots of messages that arrived beyond the wheel's reach when sent.
     far: BTreeMap<(DiscreteTime, u64), SlotId>,
     /// Earliest arrival in `far`, or `DiscreteTime::MAX` when it is empty.
@@ -123,7 +124,7 @@ impl<M> InFlight<M> {
             vacant: None,
             next_sequence: 0,
             buckets: Vec::new(),
-            occupied: Vec::new(),
+            occupied: OccupiedTicks::empty(),
             far: BTreeMap::new(),
             next_far: DiscreteTime::MAX,
             next_arrival: DiscreteTime::MAX,
@@ -263,7 +264,7 @@ impl<M> InFlight<M> {
             self.next_far = self.first_far();
             id
         } else {
-            let id = self.buckets[self.bucket_of(arrival)].first?;
+            let id = self.buckets[self.occupied.bucket(arrival)].first?;
             self.unlink(id, arrival);
             id
         };
@@ -306,25 +307,17 @@ impl<M> InFlight<M> {
         message
     }
 
-    /// Returns the wheel bucket of an arrival tick.
-    #[inline]
-    fn bucket_of(&self, arrival: DiscreteTime) -> usize {
-        let mask = self.buckets.len() as u64 - 1;
-
-        usize::try_from(arrival & mask).unwrap_or(0)
-    }
-
     /// Appends a reserved message to its arrival tick's bucket.
     #[inline]
     fn link(&mut self, timer: TimerId) {
-        let index = self.bucket_of(timer.arrival);
+        let index = self.occupied.bucket(timer.arrival);
         let previous = self.buckets[index].last.replace(timer.slot);
 
         if let Some(previous) = previous {
             self.slots[previous.index()].next = Some(timer.slot);
         } else {
             self.buckets[index].first = Some(timer.slot);
-            self.occupied[index.div_euclid(64)] |= 1 << index.rem_euclid(64);
+            self.occupied.insert(timer.arrival);
         }
 
         let slot = &mut self.slots[timer.slot.index()];
@@ -335,7 +328,7 @@ impl<M> InFlight<M> {
     /// Takes a near message out of its arrival tick's bucket.
     #[inline]
     fn unlink(&mut self, id: SlotId, arrival: DiscreteTime) {
-        let index = self.bucket_of(arrival);
+        let index = self.occupied.bucket(arrival);
         let Slot { previous, next, .. } = self.slots[id.index()];
 
         match previous {
@@ -349,7 +342,7 @@ impl<M> InFlight<M> {
         }
 
         if self.buckets[index].first.is_none() {
-            self.occupied[index.div_euclid(64)] &= !(1 << index.rem_euclid(64));
+            self.occupied.remove(arrival);
         }
     }
 
@@ -367,20 +360,20 @@ impl<M> InFlight<M> {
             return;
         };
 
-        if count > MIN_BUCKETS && self.far.len() < FAR_BEFORE_GROWTH {
+        if count > MIN_BUCKETS && self.far.len() * BUCKETS_PER_FAR_MESSAGE < count {
             return;
         }
 
         let smaller = std::mem::replace(&mut self.buckets, vec![Bucket::default(); count]);
-        self.occupied = vec![0; count.div_ceil(64)];
+        self.occupied = OccupiedTicks::new(count);
 
         for bucket in smaller {
             let first = bucket.first.map(|first| &self.slots[first.index()]);
 
             if let Some(message) = first.and_then(|slot| slot.message.as_ref()) {
-                let index = self.bucket_of(message.queued_time + 1);
-                self.buckets[index] = bucket;
-                self.occupied[index.div_euclid(64)] |= 1 << index.rem_euclid(64);
+                let arrival = message.queued_time + 1;
+                self.buckets[self.occupied.bucket(arrival)] = bucket;
+                self.occupied.insert(arrival);
             }
         }
     }
@@ -402,28 +395,14 @@ impl<M> InFlight<M> {
     }
 
     /// Returns the earliest arrival in the wheel, given that none is before
-    /// `from`, by scanning the occupied bits once around from its bucket.
+    /// `from`.
     #[inline]
     fn first_near(&self, from: DiscreteTime) -> Option<DiscreteTime> {
         if self.len == self.far.len() {
             return None;
         }
 
-        let start = self.bucket_of(from);
-        let (first_word, first_bit) = (start.div_euclid(64), start.rem_euclid(64));
-        let word = self.occupied[first_word] >> first_bit;
-
-        if word != 0 {
-            return Some(from + u64::from(word.trailing_zeros()));
-        }
-
-        // The last step revisits the first word for the bits below `from`'s.
-        (1..=self.occupied.len()).find_map(|step| {
-            let word = self.occupied[(first_word + step) & (self.occupied.len() - 1)];
-            let distance = (step * 64 - first_bit) as u64 + u64::from(word.trailing_zeros());
-
-            (word != 0).then(|| from + distance)
-        })
+        self.occupied.first_from(from)
     }
 }
 

@@ -101,6 +101,7 @@ mod in_flight;
 pub mod message;
 /// Structured simulation tracing and JSONL / Perfetto Chrome Trace export.
 pub mod trace;
+mod wheel;
 
 // Runs the README's Rust examples as doctests so they keep compiling against
 // the current API.
@@ -119,9 +120,8 @@ use experiment::{
 };
 use message::Message;
 use trace::{SimulationTrace, TraceEventKind, TraceRecorder, debug_format_payload};
+use wheel::Sleepers;
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -523,8 +523,8 @@ struct SparseSchedule {
     ready_count: usize,
     /// Lower bound on the first nonzero word in `ready`.
     min_ready_word: usize,
-    /// Wake deadlines ordered by time, then stable agent handle.
-    sleeping: BinaryHeap<Reverse<(DiscreteTime, usize)>>,
+    /// Every sleeping agent not in `ready`, by wake deadline.
+    sleeping: Sleepers,
     /// Whether any agent sleeps until `DiscreteTime::MAX` (never wakes before
     /// `u64::MAX` overflow, kept out of `sleeping` so idle populations stay O(1)).
     has_eternal_sleeper: bool,
@@ -546,7 +546,7 @@ impl SparseSchedule {
             ready: vec![0; words],
             ready_count: 0,
             min_ready_word: words,
-            sleeping: BinaryHeap::new(),
+            sleeping: Sleepers::new(agents.len()),
             has_eternal_sleeper: false,
             asleep_since: if asleep_cycles_metric {
                 vec![now; agents.len()]
@@ -554,19 +554,19 @@ impl SparseSchedule {
                 Vec::new()
             },
         };
-        let mut sleeping = Vec::new();
+
         for (handle, agent) in agents.iter().enumerate() {
             if let AgentMode::AsleepUntil { until, .. } = agent.state.mode {
-                if until == DiscreteTime::MAX {
-                    schedule.has_eternal_sleeper = true;
+                if until <= now {
+                    schedule.set_ready(handle, true);
                 } else {
-                    sleeping.push(Reverse((until, handle)));
+                    schedule.sleep(handle, until, now);
                 }
             } else if Self::runnable(&agent.state) {
                 schedule.set_ready(handle, true);
             }
         }
-        schedule.sleeping = BinaryHeap::from(sleeping);
+
         schedule
     }
 
@@ -595,26 +595,27 @@ impl SparseSchedule {
         }
     }
 
-    /// Defers wake processing until a future tick (`deadline > next_time`).
+    /// Defers an agent's next visit until `deadline`, which is after `now`.
     #[inline]
-    fn sleep(&mut self, handle: usize, deadline: DiscreteTime) {
+    fn sleep(&mut self, handle: usize, deadline: DiscreteTime, now: DiscreteTime) {
         self.set_ready(handle, false);
         if deadline == DiscreteTime::MAX {
             self.has_eternal_sleeper = true;
         } else {
-            self.sleeping.push(Reverse((deadline, handle)));
+            let agent = AgentId::from_handle(handle);
+            self.sleeping.push(agent, deadline, now);
         }
     }
 
     /// Returns the earliest tick at or after `now` at which a scheduled agent
-    /// can act. Stale heap entries make this a lower bound, which is safe.
+    /// can act.
     fn next_event(&self, now: DiscreteTime) -> Option<DiscreteTime> {
         if self.ready_count > 0 {
             return Some(now);
         }
+
         self.sleeping
-            .peek()
-            .map(|&Reverse((deadline, _))| deadline.max(now))
+            .next_deadline(now)
             .or_else(|| self.has_eternal_sleeper.then_some(DiscreteTime::MAX))
     }
 
@@ -632,19 +633,20 @@ impl SparseSchedule {
     }
 
     /// Marks due agents ready; their state changes only at their ordered visit.
-    fn wake<M>(&mut self, time: DiscreteTime, agents: &[SimulationAgent<M>]) {
-        while let Some(&Reverse((deadline, handle))) = self.sleeping.peek() {
-            if deadline > time {
-                break;
-            }
-            self.sleeping.pop();
-            if matches!(
-                agents[handle].state.mode,
-                AgentMode::AsleepUntil { until, .. } if until == deadline
-            ) {
-                self.set_ready(handle, true);
-            }
-        }
+    fn wake(&mut self, time: DiscreteTime) {
+        let Self {
+            ready,
+            ready_count,
+            min_ready_word,
+            sleeping,
+            ..
+        } = self;
+        sleeping.pop_due(time, |agent| {
+            let word = agent.index().div_euclid(64);
+            ready[word] |= 1 << agent.index().rem_euclid(64);
+            *min_ready_word = word.min(*min_ready_word);
+            *ready_count += 1;
+        });
     }
 }
 
@@ -707,7 +709,8 @@ impl Scheduler {
     #[inline(never)]
     fn before_tick_sparse<M>(&mut self, time: DiscreteTime, agents: &mut [SimulationAgent<M>]) {
         if let Self::Sparse(active) = self {
-            active.wake(time, agents);
+            active.wake(time);
+
             if active.ready_count >= agents.len().div_ceil(4) {
                 active.flush_asleep(time, agents);
                 *self = Self::Dense;
@@ -1841,7 +1844,7 @@ impl<M> Simulation<M> {
                                 new_min_word = word_idx;
                             }
                         } else {
-                            schedule.sleep(handle, deadline);
+                            schedule.sleep(handle, deadline, tick.meta.time);
                         }
                     }
                     None => {
