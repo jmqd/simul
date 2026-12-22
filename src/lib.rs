@@ -124,10 +124,6 @@ use wheel::Sleepers;
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Source of agent layout tokens; each constructed simulation takes the next.
-static NEXT_LAYOUT: AtomicU64 = AtomicU64::new(0);
 
 /// Per-agent statistics keyed by agent name; public methods return std maps.
 #[allow(
@@ -224,10 +220,6 @@ pub struct Simulation<M = ()> {
     /// name scans; `None` otherwise. Shared via `Arc` so cloning a simulation
     /// does not rebuild or duplicate the index.
     agent_name_handle_map: Option<Arc<NameIndex>>,
-
-    /// Identifies this agent layout for cached target identities. Clones share
-    /// the layout and its token; every constructed simulation gets a new one.
-    layout: u64,
 
     /// Lazily derived stream roots and delayed messages.
     tick_state: TickState<M>,
@@ -1220,6 +1212,7 @@ impl<M> Simulation<M> {
                 for message in &mut queue {
                     message.destination = Some(AgentId::from_handle(handle));
                 }
+
                 queue.reserve(history_capacity);
                 SimulationAgent {
                     agent: agent_initializer.agent,
@@ -1252,7 +1245,6 @@ impl<M> Simulation<M> {
             enable_queue_depth_metric: parameters.queue_depth_metrics,
             enable_agent_asleep_cycles_metric: parameters.asleep_cycles_metric,
             agent_name_handle_map,
-            layout: NEXT_LAYOUT.fetch_add(1, Ordering::Relaxed),
             tick_state: TickState::new(parameters.seed),
             halt_reason: None,
             yield_point: None,
@@ -1772,7 +1764,6 @@ impl<M> Simulation<M> {
         let tick = Tick {
             meta: TickMeta {
                 time: self.time,
-                layout: self.layout,
                 agent_count,
                 agent_name_handle_map: self.agent_name_handle_map.as_deref(),
             },
@@ -2259,6 +2250,7 @@ impl<M> Simulation<M> {
     ) {
         let source = message.source;
         let receiver = &mut self.agents[destination.index()];
+
         receiver.state.queue.push_back(message);
         if self.enable_queue_depth_metric {
             receiver.record_queue_depth(visible_at);

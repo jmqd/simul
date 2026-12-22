@@ -4,10 +4,12 @@ use crate::in_flight::{InFlight, SlotId};
 use crate::{DiscreteTime, SimulationError, message::Message};
 use dyn_clone::DynClone;
 use rustc_hash::FxHasher;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::hash::Hasher as _;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Possible states an Agent can be in.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Copy, Default)]
@@ -808,12 +810,46 @@ impl NameIndex {
 pub(crate) struct TickMeta<'a> {
     /// The current simulation time.
     pub(crate) time: DiscreteTime,
-    /// Identifies the agent layout, which validates cached target identities.
-    pub(crate) layout: u64,
     /// Number of agents, which bounds valid identities.
     pub(crate) agent_count: usize,
     /// Maps agent names to identities when `peers` is absent.
     pub(crate) agent_name_handle_map: Option<&'a NameIndex>,
+}
+
+/// Next block of layout tokens; each thread takes whole blocks.
+static NEXT_LAYOUT_BLOCK: AtomicU64 = AtomicU64::new(0);
+
+/// Layout tokens per block. Threads that each build a short simulation every
+/// microsecond would otherwise wait for each other's writes to one counter,
+/// which cost them 10-20% of their throughput.
+const LAYOUTS_PER_BLOCK: u64 = 1 << 12;
+
+thread_local! {
+    /// The thread's next layout token, or a multiple of the block size when it
+    /// needs a new block.
+    static NEXT_LAYOUT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Identifies the agents of one simulation and its clones, which all give a
+/// name the same identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Layout(u64);
+
+impl Layout {
+    /// Returns a layout unlike any other in the process.
+    fn unique() -> Self {
+        NEXT_LAYOUT.with(|next| {
+            let mut token = next.get();
+
+            if token % LAYOUTS_PER_BLOCK == 0 {
+                token = NEXT_LAYOUT_BLOCK.fetch_add(1, Ordering::Relaxed) * LAYOUTS_PER_BLOCK;
+            }
+
+            next.set(token + 1);
+
+            Self(token)
+        })
+    }
 }
 
 /// Mutable per-simulation state accessed infrequently by callbacks through
@@ -824,6 +860,9 @@ pub(crate) struct TickState<M> {
     pub(crate) agent_streams: AgentStreamCache,
     /// Messages sent with a delay that have not arrived.
     pub(crate) in_flight: InFlight<M>,
+    /// Identifies this agent layout for cached target identities; `None` until
+    /// a built-in agent resolves its target.
+    layout: Option<Layout>,
 }
 
 impl<M> TickState<M> {
@@ -832,6 +871,7 @@ impl<M> TickState<M> {
         Self {
             agent_streams: AgentStreamCache::new(seed),
             in_flight: InFlight::new(),
+            layout: None,
         }
     }
 }
@@ -1094,11 +1134,12 @@ impl<'a, M> AgentContext<'a, M> {
     /// per simulation layout.
     #[inline]
     fn send_cached(&mut self, target: &mut CachedTarget, payload: M) {
+        let layout = *self.tick_state.layout.get_or_insert_with(Layout::unique);
         let destination = match target.resolved {
-            Some((layout, destination)) if layout == self.meta.layout => destination,
+            Some((resolved_in, destination)) if resolved_in == layout => destination,
             _ => {
                 let destination = self.agent_id(&target.name);
-                target.resolved = Some((self.meta.layout, destination));
+                target.resolved = Some((layout, destination));
                 destination
             }
         };
@@ -1187,7 +1228,7 @@ struct CachedTarget {
     /// Name of the target agent.
     name: String,
     /// Layout and identity of the last resolution; `None` before the first.
-    resolved: Option<(u64, Option<AgentId>)>,
+    resolved: Option<(Layout, Option<AgentId>)>,
 }
 
 // The layout token comes from a process-wide counter, so printing it would make
