@@ -157,7 +157,22 @@ const MAX_AGENTS: usize = u32::MAX as usize;
 const SMALL_SIMULATION_HISTORY: usize = 16;
 
 /// Simulations with more agents than this may skip inactive agents each tick.
-const SPARSE_SCHEDULE_MIN_AGENTS: usize = 64;
+/// With fewer, looking at every agent is as cheap even when most are idle.
+const SPARSE_SCHEDULE_MIN_AGENTS: usize = 16;
+
+/// Returns how many agents must be ready before visits turn dense. From 20 to
+/// 20,000 agents, visiting all of them is cheaper once about a third run; the
+/// margin keeps small simulations from switching on chance alone.
+const fn dense_from(agent_count: usize) -> usize {
+    agent_count.div_ceil(3) + 4
+}
+
+/// Returns how few agents must run in a tick before visits turn sparse, half
+/// the share at which they turn dense, so that rebuilding the schedule stays
+/// rare around the crossover.
+const fn sparse_below(agent_count: usize) -> usize {
+    agent_count.div_ceil(6)
+}
 
 /// The current mode of a Simulation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -695,8 +710,8 @@ impl Scheduler {
         }
     }
 
-    /// Marks agents due at `time` ready, and switches to dense visits once a
-    /// quarter of the agents are ready.
+    /// Marks agents due at `time` ready, and switches to dense visits once
+    /// [`dense_from`] of them are.
     #[inline]
     fn before_tick<M>(&mut self, time: DiscreteTime, agents: &mut [SimulationAgent<M>]) {
         if matches!(self, Self::Sparse(_)) {
@@ -711,14 +726,14 @@ impl Scheduler {
         if let Self::Sparse(active) = self {
             active.wake(time);
 
-            if active.ready_count >= agents.len().div_ceil(4) {
+            if active.ready_count >= dense_from(agents.len()) {
                 active.flush_asleep(time, agents);
                 *self = Self::Dense;
             }
         }
     }
 
-    /// Switches back to sparse visits once fewer than an eighth of the agents
+    /// Switches back to sparse visits once fewer than [`sparse_below`] agents
     /// ran a callback. Separate low and high watermarks amortize rebuilding
     /// across busy and quiet phases instead of switching around one threshold.
     #[inline]
@@ -729,7 +744,7 @@ impl Scheduler {
         agents: &[SimulationAgent<M>],
         asleep_cycles_metric: bool,
     ) {
-        if matches!(self, Self::Dense) && callbacks < agents.len().div_ceil(8) {
+        if matches!(self, Self::Dense) && callbacks < sparse_below(agents.len()) {
             self.switch_to_sparse(next_time, agents, asleep_cycles_metric);
         }
     }
