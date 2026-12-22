@@ -62,6 +62,7 @@ const WORKLOADS: &[Workload] = &[
     workload("sim/fan_in_64", 1, sim_fan_in),
     workload("sim/sparse_512", 1, sim_sparse),
     workload("sim/sparse_512_scheduled", 1, sim_sparse_scheduled),
+    workload("sim/sleepers_4096", 1, sim_sleepers),
     workload("sim/relay_ring_16", 1, sim_relay_ring),
     workload("sim/timer_rpc_10k", 1, sim_timer_rpc),
     workload("sim/tick_draws_10k", 2, sim_tick_draws),
@@ -396,6 +397,39 @@ fn sim_sparse() -> Fingerprint {
 /// The sparse population without metrics, which the sparse schedule serves.
 fn sim_sparse_scheduled() -> Fingerprint {
     histories(&sparse_simulation(false))
+}
+
+/// Works for one tick, then sleeps for an irregular span below 100 ticks.
+#[derive(Clone, Debug)]
+struct Sleeper {
+    state: u64,
+}
+
+impl Agent for Sleeper {
+    fn on_tick(&mut self, ctx: &mut AgentContext<'_>) {
+        // A multiplicative generator spreads spans without drawing randomness.
+        self.state = self.state.wrapping_mul(0x5851_F42D_4C95_7F2D) + 1;
+        ctx.sleep_for(1 + (self.state >> 40) % 99);
+    }
+}
+
+/// Thousands of agents that each wake at their own time.
+fn sim_sleepers() -> Fingerprint {
+    let mut simulation = Simulation::<()>::builder(Halt::AtTime(2_000))
+        .agents((0..4_096_u64).map(|index| {
+            AgentInitializer::proactive(format!("sleeper-{index}"), Sleeper { state: index })
+        }))
+        .build()
+        .expect("unique names");
+    simulation.run();
+
+    simulation
+        .agents()
+        .iter()
+        .filter_map(|agent| agent.downcast_ref::<Sleeper>())
+        .fold(counts(&simulation), |fingerprint, sleeper| {
+            fingerprint.mix(sleeper.state)
+        })
 }
 
 /// Forwards each payload around a ring after holding it in progress.
