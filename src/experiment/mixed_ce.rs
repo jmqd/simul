@@ -711,7 +711,9 @@ fn fit_circular(units: &[f64], mean: &mut f64, std: &mut f64, min_std: f64, weig
             let (sine, cosine) = (u * TAU).sin_cos();
             (sines + sine, cosines + cosine)
         });
-    let elite_mean = if sin_sum.hypot(cos_sum) <= 1.0e-12 {
+    // Each elite adds rounding error to a resultant that cancels.
+    let tolerance = (f64::EPSILON * units.len() as f64).max(1.0e-12);
+    let elite_mean = if sin_sum.hypot(cos_sum) <= tolerance {
         *mean
     } else {
         wrap_unit(sin_sum.atan2(cos_sum) / TAU)
@@ -1358,6 +1360,28 @@ mod tests {
         let impossible = opt.categorical_probabilities(0).expect("probabilities")[3];
         assert_eq!(0.0_f64.to_bits(), impossible.to_bits());
         assert_eq!(vec![MixedValue::Category(2)], opt.ask(&mut Highest));
+    }
+
+    #[test]
+    fn opposite_elites_keep_the_circular_mean_at_any_count() {
+        for count in [2, 20_000] {
+            let mut opt = full_refit(MixedDimension::Circular {
+                lower: 0.0,
+                upper: 1.0,
+                initial_mean: Some(0.3),
+                initial_std: None,
+                min_std: None,
+            });
+            let mut samples: Vec<_> = (0..count)
+                .map(|index| {
+                    let angle = if index % 2 == 0 { 0.0 } else { 0.5 };
+                    MixedCrossEntropySample::new(vec![MixedValue::Continuous(angle)], 1.0)
+                })
+                .collect();
+            opt.tell(&mut samples).expect("tell");
+            let mean = opt.dimension_mean(0).expect("mean");
+            assert!((mean - 0.3).abs() < 1e-12, "{count} elites: mean {mean}");
+        }
     }
 
     #[test]
