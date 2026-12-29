@@ -990,6 +990,8 @@ fn apply_requested_sleep<M>(
 ) {
     if let Some(until) = sleep_until {
         if let Some(trace) = tick.trace.as_deref_mut() {
+            // Even a sleep of zero ticks ends on the next tick.
+            let until = until.max(tick.meta.time.saturating_add(1));
             push_trace_event(
                 trace,
                 tick.meta.time,

@@ -1800,6 +1800,36 @@ fn same_tick_timer_cancellations_are_traced_for_every_delay() {
 }
 
 #[test]
+fn traced_sleeps_name_the_tick_the_agent_wakes() {
+    use simul::trace::TraceEventKind;
+
+    for period in [0, 1, 3] {
+        let mut sim = Simulation::<()>::builder(Halt::AtTime(10))
+            .trace(true)
+            .agent(periodic_producer("producer", period, "nobody"))
+            .build_or_panic();
+        sim.run();
+        let trace = sim
+            .take_trace()
+            .unwrap_or_else(|| panic!("tracing was enabled"));
+        let mut promised = Vec::new();
+        let mut woke = Vec::new();
+
+        for event in trace.events() {
+            if let TraceEventKind::AgentSlept { until } = event.kind {
+                promised.push(until);
+            } else if event.kind == TraceEventKind::AgentWoke {
+                woke.push(event.time);
+            }
+        }
+
+        // The run ends before the last sleep does.
+        assert_eq!(woke, promised[..woke.len()], "period {period}");
+        assert_eq!(woke.len() + 1, promised.len(), "period {period}");
+    }
+}
+
+#[test]
 fn cancelled_timer_does_not_defeat_quiet_tick_skipping_or_sparse_scheduling() {
     // Schedule a far-future timer (tick 1_000_000) and cancel it at tick 1 under
     // >64 agents (sparse mode) so the engine skips cleanly to tick 10_000_000.
