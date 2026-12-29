@@ -2436,6 +2436,11 @@ where
         let candidate = CandidateId::new(u64::try_from(index).unwrap_or(u64::MAX));
         schedule.trials(candidate, action)
     });
+    // Every branch gets a new seed, so copy no streams derived from the old
+    // one.
+    let mut trunk = trunk.clone();
+    trunk.reseed(master_seed);
+
     experiment::run_serial(master_seed, trials, |&action, ctx| {
         let mut branch = trunk.clone();
         let future_seed = ctx.common_seed(TrialStream::TrialNoise, "simul::Simulation");
