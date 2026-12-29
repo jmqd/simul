@@ -20,6 +20,13 @@ const STACK_CATEGORY_COUNTS: usize = 64;
 /// Largest elite slice normalized into a stack buffer during `fit_dimension`.
 const STACK_ELITE_BUFFER: usize = 128;
 
+/// Largest normalized standard deviation, `2^32` spans.
+///
+/// A folded or wrapped Gaussian this wide is uniform to within rounding, and
+/// draws from it keep a resolution of about `2^-20` spans. Far wider ones leave
+/// no fraction bits, so every draw would land on a bound.
+const MAX_UNIT_STD: f64 = 4_294_967_296.0;
+
 /// Specification of one dimension in a [`MixedCrossEntropyOptimizer`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MixedDimension {
@@ -823,8 +830,8 @@ fn normalize_span_gaussian(
         } else {
             norm_mean
         },
-        raw_std / span,
-        raw_min / span,
+        (raw_std / span).min(MAX_UNIT_STD),
+        (raw_min / span).min(MAX_UNIT_STD),
     ))
 }
 
@@ -1083,9 +1090,6 @@ fn reflect_unit(value: f64) -> f64 {
 /// Reflects an out-of-domain value into `[0, 1]` without calling `libm::fmod`.
 #[cold]
 fn reflect_unit_out_of_domain(value: f64) -> f64 {
-    if !value.is_finite() {
-        return 0.5;
-    }
     // Bit-identical to `value.rem_euclid(2.0)` for all finite `f64`.
     let remainder = (-2.0_f64)
         .mul_add((value * 0.5).trunc(), value)
@@ -1111,11 +1115,7 @@ fn wrap_unit(value: f64) -> f64 {
 /// Wraps an out-of-domain value into `[0, 1)` without calling `libm::fmod`.
 #[cold]
 fn wrap_unit_out_of_domain(value: f64) -> f64 {
-    if value.is_finite() {
-        normalize_out_of_domain(value, CrossEntropyDimension::Circular)
-    } else {
-        0.0
-    }
+    normalize_out_of_domain(value, CrossEntropyDimension::Circular)
 }
 
 /// Signed shortest circular displacement from `from` to `to` on `[0, 1)`.
@@ -1280,6 +1280,51 @@ mod tests {
     }
 
     #[test]
+    fn a_very_wide_initial_deviation_samples_the_whole_range() {
+        for initial_std in [1.0e17, 1.0e200, f64::MAX] {
+            for circular in [false, true] {
+                let (lower, upper) = (0.0, 0.01);
+                let (initial_mean, initial_std, min_std) = (None, Some(initial_std), None);
+                let opt = full_refit(if circular {
+                    MixedDimension::Circular {
+                        lower,
+                        upper,
+                        initial_mean,
+                        initial_std,
+                        min_std,
+                    }
+                } else {
+                    MixedDimension::Continuous {
+                        lower,
+                        upper,
+                        initial_mean,
+                        initial_std,
+                        min_std,
+                    }
+                });
+                let mut rng = SeedDeriver::new(MasterSeed::from_u64(17))
+                    .proposal_seed(0)
+                    .rng();
+                let mut quarters = [0_usize; 4];
+
+                for point in opt.ask_batch(&mut rng, 400) {
+                    let unit = point[0].as_f64().expect("continuous") / upper;
+                    let quarter = [0.25, 0.5, 0.75]
+                        .iter()
+                        .filter(|&&edge| unit >= edge)
+                        .count();
+                    quarters[quarter] += 1;
+                }
+
+                assert!(
+                    quarters.iter().all(|&count| (60..=140).contains(&count)),
+                    "std {initial_std:?}, circular {circular}: {quarters:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mixed_unit_projections_match_rem_euclid_bit_for_bit() {
         let cases = [
             0.0,
@@ -1300,25 +1345,15 @@ mod tests {
             -((1_u64 << 53) as f64),
             f64::MAX,
             -f64::MAX,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NAN,
         ];
+
         for v in cases {
-            let expected_reflect = if v.is_finite() {
-                let p = v.rem_euclid(2.0);
-                if p <= 1.0 { p } else { 2.0 - p }
-            } else {
-                0.5
-            };
+            let p = v.rem_euclid(2.0);
+            let expected_reflect = if p <= 1.0 { p } else { 2.0 - p };
             assert_eq!(expected_reflect.to_bits(), reflect_unit(v).to_bits());
 
-            let expected_wrap = if v.is_finite() {
-                let w = v.rem_euclid(1.0);
-                if w >= 1.0 { 0.0 } else { w }
-            } else {
-                0.0
-            };
+            let w = v.rem_euclid(1.0);
+            let expected_wrap = if w >= 1.0 { 0.0 } else { w };
             assert_eq!(expected_wrap.to_bits(), wrap_unit(v).to_bits());
         }
 
