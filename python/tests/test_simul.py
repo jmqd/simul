@@ -200,6 +200,17 @@ class TestSimulBindings(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "boom from python"):
             sim.run()
 
+    def test_failed_build_reports_the_same_error_on_every_attempt(self):
+        duplicate = simul.Simulation(halt_time=5)
+        duplicate.add_periodic_consumer("twin", 1)
+        duplicate.add_periodic_consumer("twin", 1)
+        bad_gap = simul.Simulation(halt_time=5)
+        bad_gap.add_geometric_consumer("impatient", 0.5)
+        for sim, message in ((duplicate, "duplicate agent name"), (bad_gap, "mean_gap")):
+            for attempt in (sim.run, sim.run, sim.consumed_counts):
+                with self.assertRaisesRegex(ValueError, message):
+                    attempt()
+
     def test_forensic_trace_raises_exceptions_from_the_replay(self):
         sim = simul.Simulation(halt_time=10)
         sim.add_agent("late", FailsFromAgent(fail_at=5), proactive=True)

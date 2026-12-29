@@ -805,7 +805,8 @@ struct PySimulation {
 
 /// Builds one `AgentInitializer` from a pending Python specification.
 fn build_agent_initializer(
-    spec: PendingAgentSpec,
+    py: Python<'_>,
+    spec: &PendingAgentSpec,
     peer_ids: &Arc<FxHashMap<String, u32>>,
     seed_slot: &Arc<AtomicU64>,
     error_slot: &Arc<Mutex<Option<PyErr>>>,
@@ -817,14 +818,14 @@ fn build_agent_initializer(
     } = spec;
     let mut init = match kind {
         PendingAgentKind::PeriodicProducer { period, target } => {
-            periodic_producer(name, period, target)
+            periodic_producer(name, *period, target)
         }
-        PendingAgentKind::PeriodicConsumer { period } => periodic_consumer(name, period),
+        PendingAgentKind::PeriodicConsumer { period } => periodic_consumer(name, *period),
         PendingAgentKind::GeometricProducer { mean_gap, target } => {
-            geometric_producer(name, checked_mean_gap(mean_gap)?, target)
+            geometric_producer(name, checked_mean_gap(*mean_gap)?, target)
         }
         PendingAgentKind::GeometricConsumer { mean_gap } => {
-            geometric_consumer(name, checked_mean_gap(mean_gap)?)
+            geometric_consumer(name, checked_mean_gap(*mean_gap)?)
         }
         PendingAgentKind::Custom {
             obj,
@@ -832,7 +833,7 @@ fn build_agent_initializer(
             drain_all,
         } => {
             let custom = PyCustomAgent {
-                obj,
+                obj: obj.clone_ref(py),
                 name: Arc::from(name.as_str()),
                 py_name: None,
                 peer_ids: Arc::clone(peer_ids),
@@ -850,12 +851,13 @@ fn build_agent_initializer(
                 reusable_msg_args: None,
                 actions_buf: Vec::new(),
             };
-            let init = if proactive {
+            let init = if *proactive {
                 AgentInitializer::proactive(name, custom)
             } else {
                 AgentInitializer::reactive(name, custom)
             };
-            if drain_all {
+
+            if *drain_all {
                 init.drain_messages(MessageDrain::All)
             } else {
                 init
@@ -863,13 +865,15 @@ fn build_agent_initializer(
         }
     };
     if let Some(t) = asleep_until {
-        init = init.asleep_until(t);
+        init = init.asleep_until(*t);
     }
     Ok(init)
 }
 
 impl PySimulation {
-    /// Materializes the underlying Rust `Simulation` on first run or inspection.
+    /// Materializes the underlying Rust `Simulation` on first run or
+    /// inspection. Keeps the pending agents on failure, so that trying again
+    /// reports the same error instead of running without them.
     fn ensure_built(&mut self) -> PyResult<&mut Simulation<PyPayload>> {
         if self.built.is_none() {
             let halt = self.halt_time.map_or(Halt::Never, Halt::AtTime);
@@ -894,15 +898,16 @@ impl PySimulation {
                 builder = builder.trace_with_payloads(true);
             }
 
-            for spec in self.pending.drain(..) {
-                builder = builder.agent(build_agent_initializer(
-                    spec,
-                    &peer_ids,
-                    &seed_slot,
-                    &error_slot,
-                )?);
-            }
-            let sim = builder.build().map_err(value_err)?;
+            let agents = Python::attach(|py| {
+                self.pending
+                    .iter()
+                    .map(|spec| {
+                        build_agent_initializer(py, spec, &peer_ids, &seed_slot, &error_slot)
+                    })
+                    .collect::<PyResult<Vec<_>>>()
+            })?;
+            let sim = builder.agents(agents).build().map_err(value_err)?;
+            self.pending = Vec::new();
             self.built = Some(sim);
         }
         self.built
