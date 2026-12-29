@@ -21,6 +21,8 @@ Your wait (min:sec)
 What the line tells you       before (80% range)    after (80% range)
   mean stall time here, sec   98 (68-140)           108 (77-153)
   arrivals per minute         1.2 (0.6-2.2)         1.5 (1.1-2.1)
+
+2043 effective matches among 230000 simulated washrooms
 ```
 
 `--sweep` compares line lengths, and `--help` lists every option. `plot.sh`

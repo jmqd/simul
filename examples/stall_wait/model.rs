@@ -306,7 +306,7 @@ impl Estimate {
         self.batches * u64::from(BATCH)
     }
 
-    /// Posterior quantile `p` of `value`.
+    /// Posterior quantile `p` of `value`, or NaN before anything matches.
     pub(crate) fn quantile(&self, p: f64, value: impl Fn(&Match) -> f64) -> f64 {
         let mut points: Vec<(f64, f64)> =
             self.matches.iter().map(|m| (value(m), m.weight)).collect();
@@ -323,7 +323,8 @@ impl Estimate {
             .map_or(f64::NAN, |&(value, _)| value)
     }
 
-    /// Posterior probability of waiting longer than `secs`.
+    /// Posterior probability of waiting longer than `secs`, or NaN before
+    /// anything matches.
     pub(crate) fn chance_over(&self, secs: f64) -> f64 {
         let within: f64 = self
             .matches
@@ -332,7 +333,7 @@ impl Estimate {
             .map(|m| m.weight)
             .sum();
 
-        (1.0 - within / self.total).max(0.0)
+        1.0 - within / self.total
     }
 
     /// Number of equally weighted draws worth the same as these.
@@ -413,6 +414,13 @@ mod tests {
             estimate.quantile(0.5, |m| m.wait_secs),
             estimate.quantile(0.5, |m| m.slowness),
         )
+    }
+
+    #[test]
+    fn no_match_means_no_answer_rather_than_no_chance_of_a_wait() {
+        let nothing = Estimate::default();
+        assert!(nothing.quantile(0.5, |m| m.wait_secs).is_nan());
+        assert!(nothing.chance_over(60.0).is_nan());
     }
 
     #[test]
