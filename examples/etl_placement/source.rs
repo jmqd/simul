@@ -461,6 +461,11 @@ impl PostgresAgent {
             Op::CreateSlot => {
                 let lsn = self.flushed_lsn();
                 self.table_slots.insert(a, lsn);
+
+                if let Ok(table) = usize::try_from(a) {
+                    self.recorder.borrow_mut().snapshot(table, lsn);
+                }
+
                 lsn
             }
             Op::DropSlot => {

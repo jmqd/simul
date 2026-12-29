@@ -170,6 +170,16 @@ impl Recorder {
         }
     }
 
+    /// The initial copy of `table` carries everything committed up to
+    /// `snapshot`; CDC owes only what comes after it.
+    pub(crate) fn snapshot(&mut self, table: usize, snapshot: u64) {
+        if let Some(audit) = self.audit.as_mut() {
+            audit
+                .committed
+                .retain(|&(owner, lsn)| owner != table || lsn > snapshot);
+        }
+    }
+
     /// Committed transaction groups and how many of them never became
     /// durable, or `None` when the run was not audited.
     pub(crate) fn delivery(&self) -> Option<(usize, usize)> {

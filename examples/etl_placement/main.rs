@@ -916,7 +916,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, FaultPlan, Placement, Window, run_scenarios, ticks};
+    use super::{Config, FaultPlan, Placement, TableSpec, Window, run_scenarios, ticks};
 
     /// Each fault strikes at 20 s; the workload stops at 100 s and the run
     /// continues until 240 s, long enough for the slowest recovery (a
@@ -932,6 +932,52 @@ mod tests {
         config.audit_delivery = true;
         config.faults = faults;
         (name.to_owned(), config)
+    }
+
+    /// Copies `tables` tables of `rows` rows under load, then drains; checks
+    /// that every group committed after its table's snapshot became durable.
+    fn assert_sync_loses_nothing(tables: usize, rows: u64, faults: FaultPlan) {
+        let mut config = Config::baseline(Placement::WithSource);
+        config.copy_tables = vec![
+            TableSpec {
+                rows,
+                data_bytes_per_row: 200.0,
+            };
+            tables
+        ];
+        config.workload.tables = tables;
+        config.workload.rows_per_s = 5_000.0;
+        config.etl.max_fill_ms = 100.0;
+        config.etl.retry_delay_s = 1.0;
+        config.warmup = 0;
+        config.workload_until = Some(ticks(4.0));
+        config.duration = ticks(8.0);
+        config.audit_delivery = true;
+        config.faults = faults;
+
+        for (_, placement, records) in run_scenarios(&[("copy".to_owned(), config)], 1) {
+            for record in records {
+                let Ok(outcome) = record.result;
+
+                let Some((committed, lost)) = outcome.delivery else {
+                    panic!("the run was audited");
+                };
+
+                assert!(committed > 100, "only {committed} groups committed");
+                assert_eq!(
+                    lost,
+                    0,
+                    "{} lost {lost} of {committed} groups committed after the snapshots",
+                    placement.label()
+                );
+            }
+        }
+    }
+
+    /// Equal tables finish copying together, so their catch-ups overlap.
+    #[test]
+    fn overlapping_catch_ups_lose_no_committed_transaction() {
+        assert_sync_loses_nothing(2, 2_000, FaultPlan::default());
     }
 
     #[test]

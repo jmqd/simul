@@ -231,7 +231,10 @@ struct Apply {
     lp: StreamLoop,
     stored_checkpoint: u64,
     attempts: u32,
-    blocked_by: Option<usize>,
+    /// Catch-ups under way. The loop reads nothing until all have ended: it
+    /// skips rows of tables not yet handed over, so it must not pass any
+    /// catch-up's end.
+    catch_ups: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -843,7 +846,8 @@ impl EtlAgent {
         let (lp, streaming) = match id {
             LoopId::Apply => {
                 let streaming =
-                    self.apply.state == ApplyState::Streaming && self.apply.blocked_by.is_none();
+                    self.apply.state == ApplyState::Streaming && self.apply.catch_ups == 0;
+
                 (&mut self.apply.lp, streaming)
             }
             LoopId::Catchup(worker) => {
@@ -879,12 +883,14 @@ impl EtlAgent {
             };
         }
         let paused = lp.paused || lp.checkpoint.is_some();
-        if id == LoopId::Apply && (paused || self.apply.blocked_by.is_some()) {
+
+        if id == LoopId::Apply && (paused || self.apply.catch_ups > 0) {
             let mut recorder = self.recorder.borrow_mut();
             if paused {
                 recorder.paused_ticks += 1;
             }
-            if self.apply.blocked_by.is_some() {
+
+            if self.apply.catch_ups > 0 {
                 recorder.blocked_ticks += 1;
             }
         }
@@ -910,7 +916,7 @@ impl EtlAgent {
         let request_per_row = self.request_per_row;
         let deadline = self.max_fill_ticks;
         let heartbeat = self.heartbeat_ticks;
-        let apply_blocked = self.apply.blocked_by.is_some();
+        let apply_blocked = self.apply.catch_ups > 0;
         let streaming = match id {
             LoopId::Apply => self.apply.state == ApplyState::Streaming && !apply_blocked,
             // The connection exists from the handshake on; the stream starts
@@ -1235,7 +1241,7 @@ impl EtlAgent {
                     Step::Connect(ConnKind::Replication),
                     Step::Sql(Op::StartCatchup, entry.table as u64, 0),
                 ]));
-                self.apply.blocked_by = Some(worker);
+                self.apply.catch_ups += 1;
                 self.advance(Owner::Catchup(worker), now);
             }
             Phase::Cleanup => {
@@ -1248,7 +1254,8 @@ impl EtlAgent {
                     self.conn_owner.remove(&conn);
                     self.net.close(conn);
                 }
-                self.apply.blocked_by = None;
+
+                self.apply.catch_ups -= 1;
                 self.apply_from[table] = Some(until);
                 self.sync_done[table] = Some(until);
                 self.recorder.borrow_mut().tables[table].catchup_finished = Some(now);
