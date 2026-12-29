@@ -15,9 +15,9 @@ use simul::experiment::{
     CrossEntropyDimension, CrossEntropyError, CrossEntropyOptimizer, CrossEntropySample,
     FailurePolicy, Feasible, FeasibleFirst, FiniteValue, MasterSeed, MaximizeBernoulliRate,
     MaximizeFinite, MaximizeWilsonLowerBound, NonFinitePolicy, ReduceError, ReplicationId,
-    RetentionPolicy, RunError, ScalarReducer, ScalarSummary, SelectionPolicy, TrialContext,
-    TrialId, TrialRecord, TrialRng, TrialSpec, TrialStream, aggregate_bernoulli, aggregate_scalar,
-    retain_records, run_serial, run_serial_bounded, select_best,
+    RetentionPolicy, RunError, ScalarReducer, ScalarSummary, SeedDeriver, SelectionPolicy,
+    TrialContext, TrialId, TrialRecord, TrialRng, TrialSpec, TrialStream, aggregate_bernoulli,
+    aggregate_scalar, retain_records, run_serial, run_serial_bounded, select_best,
     simulated_annealing_search_with_rng,
 };
 use std::cmp::Ordering;
@@ -830,6 +830,43 @@ fn random_search_keeps_budget_rejects_bad_tells_atomically_and_tracks_best() {
                 }
             }
             check_search(&search, &model, budget, case, step);
+        }
+    }
+}
+
+// Law: a proposal draws from the stream its token keys, whatever else is asked
+// for with it, so `SeedDeriver` can recreate any proposal alone.
+#[test]
+fn proposals_draw_from_the_streams_their_tokens_key() {
+    /// Draws past the blocks that a stream computes one at a time.
+    fn draws(rng: &mut TrialRng) -> [u64; 40] {
+        std::array::from_fn(|_| rng.next_u64())
+    }
+
+    for case in 0..60_u64 {
+        let mut r = rng(70_000 + case);
+        let seed = master(&mut r);
+        let alone = SeedDeriver::new(seed);
+        let budget = r.random_range(0..60);
+        let mut search: SeededRandomSearch<_, i32, _, _> =
+            SeededRandomSearch::new(seed, budget, draws, MaxI32);
+
+        while search.status().asked < budget {
+            for asked in search.ask(r.random_range(1..=30)) {
+                let mut stream = alone.proposal_seed(asked.token.value()).rng();
+                assert_eq!(draws(&mut stream), asked.candidate, "case {case}");
+            }
+        }
+
+        let points = sample_bounded(seed, index(budget), &[(0.0, 1.0); 3])
+            .unwrap_or_else(|error| panic!("case {case}: valid bounds: {error:?}"));
+
+        for (token, point) in (0..).zip(points) {
+            let expected = [0, 1, 2].map(|dimension| {
+                let seed = alone.proposal_dimension_seed(token, dimension);
+                seed.rng().uniform_f64()
+            });
+            assert_eq!(expected.as_slice(), point, "case {case}: point {token}");
         }
     }
 }

@@ -136,7 +136,7 @@ pub(crate) fn chacha12_blocks(first: BlockPosition, step: Step, blocks: &mut [Bl
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-pub(crate) use neon::chacha12_blocks;
+pub(crate) use neon::{chacha12_blocks, keyed_first_blocks};
 
 /// Eight blocks at once in NEON registers. The same loops over `[u32; 4]`
 /// lanes compile to scalar code that takes 60% longer or more.
@@ -149,6 +149,9 @@ mod neon {
         vreinterpretq_u32_u64, vreinterpretq_u64_u32, vrev32q_u16, vshlq_n_u32, vsriq_n_u32,
         vst1q_u32, vtrn1q_u32, vtrn1q_u64, vtrn2q_u32, vtrn2q_u64,
     };
+
+    use super::super::core::BLAKE3_MSG_SCHEDULE;
+    use super::CHACHA_CONSTANTS;
 
     /// Lanes in one register.
     const LANES: usize = 4;
@@ -230,6 +233,13 @@ mod neon {
         fn rotate_left_7(self) -> Self {
             // SAFETY: NEON as above.
             Self(unsafe { vsriq_n_u32::<25>(vshlq_n_u32::<7>(self.0), self.0) })
+        }
+
+        /// Rotates every lane right by `RIGHT` bits; `LEFT` is `32 - RIGHT`.
+        #[inline]
+        fn rotate_right<const RIGHT: i32, const LEFT: i32>(self) -> Self {
+            // SAFETY: NEON as above.
+            Self(unsafe { vsriq_n_u32::<RIGHT>(vshlq_n_u32::<LEFT>(self.0), self.0) })
         }
 
         /// Turns four words of four blocks into four blocks' four words.
@@ -337,6 +347,97 @@ mod neon {
                 }
             }
         }
+    }
+
+    /// Half of four independent `BLAKE3` mixes: adds one message word to each,
+    /// then rotates by `D` and `B` bits; `D_LEFT` and `B_LEFT` complement them.
+    #[allow(
+        clippy::inline_always,
+        reason = "out of line, the state moves through memory on every call"
+    )]
+    #[inline(always)]
+    fn half_mixes<const D: i32, const D_LEFT: i32, const B: i32, const B_LEFT: i32>(
+        state: &mut [Lanes; BLOCK_WORDS],
+        words: [[usize; 4]; 4],
+        added: [Lanes; 4],
+    ) {
+        for ([a, b, _, d], added) in words.into_iter().zip(added) {
+            state[a] = state[a].add(state[b]).add(added);
+            state[d] = state[d].xor(state[a]).rotate_right::<D, D_LEFT>();
+        }
+
+        for [_, b, c, d] in words {
+            state[c] = state[c].add(state[d]);
+            state[b] = state[b].xor(state[c]).rotate_right::<B, B_LEFT>();
+        }
+    }
+
+    /// Compresses eight `BLAKE3` messages from one `initial` state. Returns
+    /// their hashes and the first block of the `ChaCha12` stream each one keys.
+    #[inline(never)]
+    pub(crate) fn keyed_first_blocks(
+        initial: &Block,
+        messages: &[Block; WIDE_BLOCKS],
+    ) -> ([[u32; 8]; WIDE_BLOCKS], [Block; WIDE_BLOCKS]) {
+        let messages: [[Lanes; BLOCK_WORDS]; GROUPS] = std::array::from_fn(|group| {
+            let lanes = &messages[LANES * group..][..LANES];
+            std::array::from_fn(|word| Lanes::load(std::array::from_fn(|lane| lanes[lane][word])))
+        });
+        let mut state = [initial.map(Lanes::splat); GROUPS];
+
+        for order in &BLAKE3_MSG_SCHEDULE {
+            for (group, message) in state.iter_mut().zip(&messages) {
+                let added = |first| std::array::from_fn(|mix| message[order[first + 2 * mix]]);
+                half_mixes::<16, 16, 12, 20>(group, COLUMNS, added(0));
+                half_mixes::<8, 24, 7, 25>(group, COLUMNS, added(1));
+                half_mixes::<16, 16, 12, 20>(group, DIAGONALS, added(8));
+                half_mixes::<8, 24, 7, 25>(group, DIAGONALS, added(9));
+            }
+        }
+
+        let keys: [[Lanes; 8]; GROUPS] =
+            state.map(|group| std::array::from_fn(|word| group[word].xor(group[word + 8])));
+        let input = keys.map(|key| {
+            let mut input = [Lanes::splat(0); BLOCK_WORDS];
+            input[..4].copy_from_slice(&CHACHA_CONSTANTS.map(Lanes::splat));
+            input[4..12].copy_from_slice(&key);
+            input
+        });
+        let mut state = input;
+
+        for _ in 0..6 {
+            for group in &mut state {
+                quarter_rounds(group, COLUMNS);
+            }
+
+            for group in &mut state {
+                quarter_rounds(group, DIAGONALS);
+            }
+        }
+
+        let blocks: [[Lanes; BLOCK_WORDS]; GROUPS] = std::array::from_fn(|group| {
+            std::array::from_fn(|word| state[group][word].add(input[group][word]))
+        });
+
+        (unpack(&keys), unpack(&blocks))
+    }
+
+    /// Gathers each lane's words into a block of its own.
+    #[inline]
+    fn unpack<const N: usize>(groups: &[[Lanes; N]; GROUPS]) -> [[u32; N]; WIDE_BLOCKS] {
+        let mut blocks = [[0; N]; WIDE_BLOCKS];
+
+        for (blocks, group) in blocks.chunks_exact_mut(LANES).zip(groups) {
+            for first in (0..N).step_by(LANES) {
+                let words = std::array::from_fn(|lane| group[first + lane]);
+
+                for (block, words) in blocks.iter_mut().zip(Lanes::transpose(words)) {
+                    block[first..][..LANES].copy_from_slice(&words.to_words());
+                }
+            }
+        }
+
+        blocks
     }
 }
 

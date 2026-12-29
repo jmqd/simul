@@ -1,5 +1,7 @@
 //! Engine-independent deterministic experiment execution and reduction.
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use super::chacha::keyed_first_blocks;
 use super::chacha::{
     BLOCK_WORDS, Block, BlockPosition, Step, WIDE_BLOCKS, WIDE_BLOCKS_ARE_CHEAP, chacha12_block,
     chacha12_blocks,
@@ -59,7 +61,7 @@ const BLAKE3_IV: [u32; 8] = [
     0x5BE0_CD19,
 ];
 /// `BLAKE3` message word permutation schedule across the 7 rounds.
-const BLAKE3_MSG_SCHEDULE: [[usize; 16]; 7] = [
+pub(super) const BLAKE3_MSG_SCHEDULE: [[usize; 16]; 7] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
     [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
@@ -764,6 +766,17 @@ impl Keystream {
 }
 
 impl TrialRng {
+    /// Returns the stream that begins at `start`, given the block there.
+    #[inline]
+    const fn from_first_block(start: BlockPosition, words: Block) -> Self {
+        Self(Keystream::Single(SingleBlock {
+            position: start,
+            words,
+            next: 0,
+            computed: 1,
+        }))
+    }
+
     /// Returns the next uniformly distributed `u64` from the stream.
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
@@ -840,16 +853,13 @@ impl AgentStreams {
     /// Returns `self.rng(tick, 0)`, given its first block's `words`.
     #[inline]
     pub(crate) const fn rng_from_first_block(&self, tick: u64, words: &Block) -> TrialRng {
-        TrialRng(Keystream::Single(SingleBlock {
-            position: BlockPosition {
-                key: self.0,
-                stream: tick,
-                block: 0,
-            },
-            words: *words,
-            next: 0,
-            computed: 1,
-        }))
+        let start = BlockPosition {
+            key: self.0,
+            stream: tick,
+            block: 0,
+        };
+
+        TrialRng::from_first_block(start, *words)
     }
 }
 
@@ -989,6 +999,102 @@ impl SeedDeriver {
         heap.extend_from_slice(header);
         heap.extend_from_slice(tail);
         DerivedSeed(*blake3::keyed_hash(&self.master.0, &heap).as_bytes())
+    }
+}
+
+impl SeedDeriver {
+    /// Visits the streams of `count` proposals in token order, starting at
+    /// `first`. `fields` returns what keys a token's seed: the token alone, as
+    /// in [`Self::proposal_seed`], or with a dimension, as in
+    /// [`Self::proposal_dimension_seed`].
+    #[inline]
+    pub(crate) fn for_each_proposal_rng<const FIELDS: usize>(
+        self,
+        first: u64,
+        count: usize,
+        fields: impl Fn(u64) -> [u64; FIELDS],
+        mut visit: impl FnMut(u64, TrialRng),
+    ) {
+        let mut next = first;
+        let mut left = count;
+
+        while left >= WIDE_BLOCKS {
+            let tokens = std::array::from_fn(|lane| next + lane as u64);
+            self.visit_proposal_batch(tokens, &fields, &mut visit);
+            next += WIDE_BLOCKS as u64;
+            left -= WIDE_BLOCKS;
+        }
+
+        for token in (next..).take(left) {
+            visit(token, self.proposal_rng(fields(token)));
+        }
+    }
+
+    /// Returns the stream of one proposal, given what keys its seed. Computes
+    /// the first block at once, since a known position makes that cheaper.
+    #[inline(never)]
+    fn proposal_rng<const FIELDS: usize>(self, fields: [u64; FIELDS]) -> TrialRng {
+        let DerivedSeed(key) = self.block_seed(&PROPOSAL_PREFIX, fields);
+        let start = BlockPosition {
+            key,
+            stream: 0,
+            block: 0,
+        };
+
+        TrialRng::from_first_block(start, chacha12_block(start))
+    }
+
+    /// Visits the streams of eight proposals, whose seeds and first blocks are
+    /// computed together. Out of line, its large frame costs shorter batches
+    /// nothing.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[inline(never)]
+    fn visit_proposal_batch<const FIELDS: usize>(
+        self,
+        tokens: [u64; WIDE_BLOCKS],
+        fields: &impl Fn(u64) -> [u64; FIELDS],
+        visit: &mut impl FnMut(u64, TrialRng),
+    ) {
+        let mut bytes = [0; BLAKE3_BLOCK_LEN];
+        let len = PROPOSAL_PREFIX.len() + 8 * FIELDS;
+        bytes[..PROPOSAL_PREFIX.len()].copy_from_slice(&PROPOSAL_PREFIX);
+        let messages = tokens.map(|token| {
+            bytes[PROPOSAL_PREFIX.len()..len]
+                .copy_from_slice(fields(token).map(u64::to_le_bytes).as_flattened());
+
+            le_words(&bytes)
+        });
+
+        let mut initial = [0; BLOCK_WORDS];
+        initial[..8].copy_from_slice(&le_words::<8>(&self.master.0));
+        initial[8..12].copy_from_slice(&BLAKE3_IV[..4]);
+        initial[14] = u32::try_from(len).unwrap_or(BLAKE3_BLOCK_LEN_U32);
+        initial[15] = BLAKE3_KEYED_SINGLE_FLAGS;
+
+        let (keys, blocks) = keyed_first_blocks(&initial, &messages);
+
+        for ((token, key), words) in tokens.into_iter().zip(&keys).zip(blocks) {
+            let start = BlockPosition {
+                key: le_bytes_from_words_32(key),
+                stream: 0,
+                block: 0,
+            };
+            visit(token, TrialRng::from_first_block(start, words));
+        }
+    }
+
+    /// Visits the streams of eight proposals.
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[inline]
+    fn visit_proposal_batch<const FIELDS: usize>(
+        self,
+        tokens: [u64; WIDE_BLOCKS],
+        fields: &impl Fn(u64) -> [u64; FIELDS],
+        visit: &mut impl FnMut(u64, TrialRng),
+    ) {
+        for token in tokens {
+            visit(token, self.proposal_rng(fields(token)));
+        }
     }
 }
 

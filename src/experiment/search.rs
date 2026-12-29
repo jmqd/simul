@@ -633,13 +633,19 @@ where
             window: &mut self.pending.window,
             committed: false,
         };
-        for value in (self.next_token..).take(count) {
-            let token = ProposalToken::new(value);
-            let mut rng = self.deriver.proposal_seed(value).rng();
-            let candidate = (self.generator)(&mut rng);
-            rollback.window.push_back(Some(candidate.clone()));
-            asked.push(Asked { token, candidate });
-        }
+        self.deriver.for_each_proposal_rng(
+            self.next_token,
+            count,
+            |token| [token],
+            |token, mut rng| {
+                let candidate = (self.generator)(&mut rng);
+                rollback.window.push_back(Some(candidate.clone()));
+                asked.push(Asked {
+                    token: ProposalToken::new(token),
+                    candidate,
+                });
+            },
+        );
         rollback.committed = true;
         drop(rollback);
         self.pending.outstanding += count;
@@ -754,14 +760,22 @@ pub fn sample_bounded(
 ) -> Result<Vec<Vec<f64>>, BoundsError> {
     validate_bounds(bounds)?;
     let deriver = SeedDeriver::new(master_seed);
-    let mut candidates = Vec::with_capacity(budget);
-    for token in (0_u64..).take(budget) {
-        let mut candidate = Vec::with_capacity(bounds.len());
-        for (&(lower, upper), dimension) in bounds.iter().zip(0_u64..) {
-            let mut rng = deriver.proposal_dimension_seed(token, dimension).rng();
-            candidate.push(scale_unit_to_bound(rng.uniform_f64(), lower, upper));
-        }
-        candidates.push(candidate);
+    let mut candidates: Vec<_> = (0..budget)
+        .map(|_| Vec::with_capacity(bounds.len()))
+        .collect();
+
+    for (&(lower, upper), dimension) in bounds.iter().zip(0_u64..) {
+        let mut unfilled = candidates.iter_mut();
+        deriver.for_each_proposal_rng(
+            0,
+            budget,
+            |token| [token, dimension],
+            |_, mut rng| {
+                if let Some(candidate) = unfilled.next() {
+                    candidate.push(scale_unit_to_bound(rng.uniform_f64(), lower, upper));
+                }
+            },
+        );
     }
     Ok(candidates)
 }
