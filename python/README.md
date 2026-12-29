@@ -61,3 +61,6 @@ assert branch_b.agent("actor").reward > branch_a.agent("actor").reward
   branch shares no mutable object with the original, and objects that agents
   share stay shared within the branch. It raises if `copy.deepcopy` cannot copy
   one of them.
+- An exception raised in `on_message` or `on_tick` ends the run after that tick
+  and is raised by the run method. A run past tick `2**64 - 1` raises
+  `RuntimeError` and leaves `mode` at `"failed"`.

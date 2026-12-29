@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -43,6 +44,21 @@ fn value_err(err: impl std::error::Error) -> PyErr {
         source = cause.source();
     }
     PyValueError::new_err(message)
+}
+
+/// Runs `engine` and converts a panic, such as a wake-up time beyond
+/// `u64::MAX`, into a Python `RuntimeError`. The simulation it ran has marked
+/// itself failed and refuses to run again.
+fn catch_engine_panic<T>(engine: impl FnOnce() -> T) -> PyResult<T> {
+    catch_unwind(AssertUnwindSafe(engine)).map_err(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("simulation engine panicked");
+
+        PyRuntimeError::new_err(message.to_owned())
+    })
 }
 
 /// Python object payload carried by simulation messages.
@@ -1130,22 +1146,38 @@ impl PySimulation {
 
     /// Runs the simulation until it halts or is interrupted; `yield_control`
     /// requests do not stop it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exception a custom agent raised, or `RuntimeError` if time
+    /// would exceed `2**64 - 1`, after which `mode` is `"failed"`.
     fn run(&mut self) -> PyResult<PyRunOutcome> {
-        self.ensure_built()?.run();
+        let sim = self.ensure_built()?;
+        catch_engine_panic(|| sim.run())?;
         self.finished_run_outcome()
     }
 
     /// Runs until `time` (without executing `time`) unless the run halts or
     /// is interrupted first; `yield_control` requests do not stop it.
+    ///
+    /// # Errors
+    ///
+    /// As `run`.
     fn run_until(&mut self, time: u64) -> PyResult<PyRunOutcome> {
-        self.ensure_built()?.run_until(time);
+        let sim = self.ensure_built()?;
+        catch_engine_panic(|| sim.run_until(time))?;
         self.finished_run_outcome()
     }
 
     /// Runs until an agent yields, `max_time` is reached, or the run halts.
+    ///
+    /// # Errors
+    ///
+    /// As `run`.
     #[pyo3(signature = (max_time=None))]
     fn run_until_yield(&mut self, max_time: Option<u64>) -> PyResult<PyRunOutcome> {
-        let outcome = self.ensure_built()?.run_until_yield(max_time);
+        let sim = self.ensure_built()?;
+        let outcome = catch_engine_panic(|| sim.run_until_yield(max_time))?;
         self.take_callback_error()?;
         Ok(outcome.into())
     }
@@ -1332,7 +1364,9 @@ impl PySimulation {
         let Some(sim) = cloned.built.take() else {
             return Err(PyRuntimeError::new_err("simulation not initialized"));
         };
-        let report = forensic_replay_with_payloads(sim, ReplayWindow::new(start, end));
+
+        let window = ReplayWindow::new(start, end);
+        let report = catch_engine_panic(|| forensic_replay_with_payloads(sim, window))?;
         cloned.take_callback_error()?;
         Ok(report.trace.to_perfetto_json())
     }

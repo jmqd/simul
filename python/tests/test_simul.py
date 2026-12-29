@@ -105,6 +105,11 @@ class PayloadStampingAgent:
             self.received.append(msg.payload)
 
 
+class OversleepingAgent:
+    def on_tick(self, ctx):
+        ctx.sleep_for(2**64 - 2 - ctx.time)
+
+
 class TimerChurnAgent:
     """Schedules many short timers so stale handles get pruned, while one
     long timer must stay cancellable across prunes."""
@@ -235,6 +240,18 @@ class TestSimulBindings(unittest.TestCase):
             for attempt in (sim.run, sim.run, sim.consumed_counts):
                 with self.assertRaisesRegex(ValueError, message):
                     attempt()
+
+    def test_time_beyond_u64_raises_runtime_error_and_fails_the_simulation(self):
+        overflowing_wake = simul.Simulation()
+        overflowing_wake.add_periodic_producer("rare", 2**63, "nobody")
+        overflowing_clock = simul.Simulation()
+        overflowing_clock.add_agent("sleeper", OversleepingAgent(), proactive=True)
+        for sim in (overflowing_wake, overflowing_clock):
+            with self.assertRaisesRegex(RuntimeError, "exceeds u64::MAX"):
+                sim.run()
+            self.assertEqual(sim.mode, "failed")
+            with self.assertRaisesRegex(RuntimeError, "cannot run again"):
+                sim.run_until_yield()
 
     def test_forensic_trace_raises_exceptions_from_the_replay(self):
         sim = simul.Simulation(halt_time=10)
