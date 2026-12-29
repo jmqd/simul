@@ -24,7 +24,7 @@ What the line tells you       before (80% range)    after (80% range)
 ```
 
 `--sweep` compares line lengths, and `--help` lists every option. `plot.sh`
-draws charts of men and women in Japan and the USA with gnuplot:
+draws charts of men and women in Japan with gnuplot:
 
 ```sh
 examples/stall_wait/plot.sh /tmp/stall-plots

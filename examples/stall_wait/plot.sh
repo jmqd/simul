@@ -1,5 +1,5 @@
 #!/bin/sh
-# Draw charts of stall times and waits for men and women in Japan and the USA.
+# Draw charts of stall times and waits for men and women in Japan.
 #
 # Usage: examples/stall_wait/plot.sh OUT_DIR
 #
@@ -23,11 +23,11 @@ ensure() { "$@" || err "command failed: $*"; }
 
 usage() { ensure sed -n '2,/^set -u/s/^# \{0,1\}//p' "$0"; }
 
-# Write one table for one group: write_table SEX REGION TABLE
+# Write one table for one group: write_table SEX TABLE
 write_table() {
-    "$repo/target/release/examples/stall_wait" --sex "$1" --region "$2" \
-        --venue "$VENUE" --stalls "$STALLS" --tsv "$3" \
-        >"$data/$1-$2-$3.tsv" || err "no $3 table for $1 in $2"
+    "$repo/target/release/examples/stall_wait" --sex "$1" --region japan \
+        --venue "$VENUE" --stalls "$STALLS" --tsv "$2" \
+        >"$data/$1-$2.tsv" || err "no $2 table for $1"
 }
 
 main() {
@@ -46,10 +46,8 @@ main() {
     ensure cargo build --release --features parallel --example stall_wait
 
     for sex in women men; do
-        for region in japan north-america; do
-            for table in stays mean wait; do
-                write_table "$sex" "$region" "$table"
-            done
+        for table in stays mean wait; do
+            write_table "$sex" "$table"
         done
     done
 
