@@ -77,10 +77,6 @@ struct StaircasePoint {
     s0: u64,
     /// Maximized sortable key for objective 1 (strictly increasing along the staircase).
     s1: u64,
-    /// Raw objective 0 value for O(F) `hypervolume_2d` sweeps.
-    x: f64,
-    /// Raw objective 1 value for O(F) `hypervolume_2d` sweeps.
-    y: f64,
 }
 
 /// Contiguous objective-key acceleration structure backing [`ParetoArchive`].
@@ -175,6 +171,22 @@ const fn directed_sortable_u64(value: f64, direction: ObjectiveDirection) -> u64
         ObjectiveDirection::Maximize => key,
         ObjectiveDirection::Minimize => !key,
     }
+}
+
+/// Inverts [`directed_sortable_u64`], returning `+0.0` for either zero.
+#[inline]
+const fn directed_value(key: u64, direction: ObjectiveDirection) -> f64 {
+    let key = match direction {
+        ObjectiveDirection::Maximize => key,
+        ObjectiveDirection::Minimize => !key,
+    };
+    let sign_mask = if (key >> 63) != 0 {
+        1_u64 << 63
+    } else {
+        u64::MAX
+    };
+
+    f64::from_bits(key ^ sign_mask)
 }
 
 /// Compares two flat sortable key slices in one pass: returns
@@ -351,12 +363,8 @@ impl<C> ParetoArchive<C> {
             slot
         } else {
             let evict_end = pos + staircase[pos..].partition_point(|pt| pt.s1 <= y);
-            let point = StaircasePoint {
-                s0: x,
-                s1: y,
-                x: objectives[0],
-                y: objectives[1],
-            };
+            let point = StaircasePoint { s0: x, s1: y };
+
             if evict_end == pos {
                 staircase.insert(pos, point);
                 slot
@@ -564,11 +572,11 @@ impl<C> ParetoArchive<C> {
         let mut best_y = 0.0_f64;
         let mut pending: Option<(f64, f64)> = None;
         for pt in staircase {
-            let dx = improvement_margin(pt.x, reference[0], d0);
+            let dx = improvement_margin(directed_value(pt.s0, d0), reference[0], d0);
             if dx <= 0.0 {
                 break;
             }
-            let dy = improvement_margin(pt.y, reference[1], d1);
+            let dy = improvement_margin(directed_value(pt.s1, d1), reference[1], d1);
             if dy <= 0.0 {
                 continue;
             }
