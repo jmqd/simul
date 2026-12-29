@@ -1,4 +1,5 @@
 import json
+import signal
 import threading
 import unittest
 
@@ -252,6 +253,33 @@ class TestSimulBindings(unittest.TestCase):
             self.assertEqual(sim.mode, "failed")
             with self.assertRaisesRegex(RuntimeError, "cannot run again"):
                 sim.run_until_yield()
+
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX timers")
+    def test_signal_handler_exception_pauses_a_run_without_python_agents(self):
+        class Alarm(Exception):
+            pass
+
+        def on_alarm(signum, frame):
+            raise Alarm
+
+        halt_time = 10**9
+        sim = simul.Simulation(halt_time=halt_time)
+        sim.add_periodic_producer("producer", 100, "consumer")
+        sim.add_periodic_consumer("consumer", 1)
+        previous = signal.signal(signal.SIGVTALRM, on_alarm)
+        try:
+            # CPU time, so that a busy host cannot fire it before the run.
+            signal.setitimer(signal.ITIMER_VIRTUAL, 0.02)
+            with self.assertRaises(Alarm):
+                sim.run()
+        finally:
+            signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+            signal.signal(signal.SIGVTALRM, previous)
+        self.assertEqual(sim.mode, "paused")
+        self.assertLess(sim.time, halt_time)
+        resumed_at = sim.time
+        self.assertEqual(sim.run_until(resumed_at + 1000).kind, "paused_at_time")
+        self.assertEqual(sim.produced_counts()["producer"], -(-sim.time // 100))
 
     def test_forensic_trace_raises_exceptions_from_the_replay(self):
         sim = simul.Simulation(halt_time=10)

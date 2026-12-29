@@ -6,6 +6,7 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
@@ -441,6 +442,13 @@ fn py_refcnt<T>(_py: Python<'_>, obj: &Py<T>) -> isize {
     // and `obj` owns a valid live Python object pointer.
     unsafe { pyo3::ffi::Py_REFCNT(obj.as_ptr()) }
 }
+
+/// Ticks in the first slice of a run, after which slices adapt.
+const FIRST_SLICE_TICKS: u64 = 1024;
+
+/// How long a run may hold the interpreter before it looks for signals and
+/// lets other Python threads in.
+const SLICE_GOAL: Duration = Duration::from_millis(20);
 
 /// Smallest `timer_map` size at which fired timers are pruned.
 const TIMER_PRUNE_MIN: usize = 64;
@@ -987,25 +995,70 @@ impl PySimulation {
             .map_or(Ok(()), Err)
     }
 
-    /// Re-raises any callback exception, else reports how the last
-    /// `Simulation::run` or `Simulation::run_until` ended. They return
-    /// nothing and ignore yields, so the mode and halt reason tell.
-    fn finished_run_outcome(&mut self) -> PyResult<PyRunOutcome> {
-        self.take_callback_error()?;
+    /// Runs until `until`, a yield if `pause_at_yields`, or the end of the run.
+    ///
+    /// Runs in slices, since pausing never changes a run. Built-in agents
+    /// execute no Python code, so without slices nothing would handle Ctrl-C.
+    fn run_in_slices(
+        &mut self,
+        py: Python<'_>,
+        until: Option<u64>,
+        pause_at_yields: bool,
+    ) -> PyResult<PyRunOutcome> {
         let sim = self.ensure_built()?;
-        let outcome = match sim.mode() {
+        let mut slice = FIRST_SLICE_TICKS;
+        let outcome = loop {
+            let started = Instant::now();
+            let slice_end = sim
+                .time()
+                .checked_add(slice)
+                .filter(|&end| until.is_none_or(|until| end < until));
+            let pause_at = slice_end.or(until);
+            let outcome = catch_engine_panic(|| {
+                if pause_at_yields {
+                    return sim.run_until_yield(pause_at);
+                }
+
+                match pause_at {
+                    Some(time) => sim.run_until(time),
+                    None => sim.run(),
+                }
+
+                Self::finished_run_outcome(sim)
+            });
+
+            if slice_end.is_none() || !matches!(outcome, Ok(RunOutcome::PausedAtTime)) {
+                break outcome;
+            }
+
+            if started.elapsed() < SLICE_GOAL {
+                slice = slice.saturating_mul(2);
+            } else {
+                slice = (slice / 2).max(1);
+            }
+
+            py.check_signals()?;
+            py.detach(|| {});
+        };
+        self.take_callback_error()?;
+        Ok(outcome?.into())
+    }
+
+    /// Reports how the last `Simulation::run` or `Simulation::run_until`
+    /// ended. They return nothing and ignore yields, so the mode and halt
+    /// reason tell.
+    fn finished_run_outcome(sim: &Simulation<PyPayload>) -> RunOutcome {
+        match sim.mode() {
             SimulationMode::Completed => sim.halt_reason().map_or(RunOutcome::Halted, |reason| {
                 RunOutcome::Interrupted(reason.to_owned())
             }),
             SimulationMode::Paused => RunOutcome::PausedAtTime,
-            SimulationMode::Constructed | SimulationMode::Running | SimulationMode::Failed => {
-                return Err(PyRuntimeError::new_err(
-                    "simulation run returned without completing or pausing",
-                ));
+            mode @ (SimulationMode::Constructed
+            | SimulationMode::Running
+            | SimulationMode::Failed) => {
+                panic!("a run that returns has completed or paused, not {mode:?}")
             }
-        };
-
-        Ok(outcome.into())
+        }
     }
 
     /// Queues an agent for construction when the simulation is first built.
@@ -1150,11 +1203,11 @@ impl PySimulation {
     /// # Errors
     ///
     /// Returns the exception a custom agent raised, or `RuntimeError` if time
-    /// would exceed `2**64 - 1`, after which `mode` is `"failed"`.
-    fn run(&mut self) -> PyResult<PyRunOutcome> {
-        let sim = self.ensure_built()?;
-        catch_engine_panic(|| sim.run())?;
-        self.finished_run_outcome()
+    /// would exceed `2**64 - 1`, after which `mode` is `"failed"`. An
+    /// exception from a signal handler, such as `KeyboardInterrupt`, leaves the
+    /// simulation paused between ticks, and another run continues it.
+    fn run(&mut self, py: Python<'_>) -> PyResult<PyRunOutcome> {
+        self.run_in_slices(py, None, false)
     }
 
     /// Runs until `time` (without executing `time`) unless the run halts or
@@ -1163,10 +1216,8 @@ impl PySimulation {
     /// # Errors
     ///
     /// As `run`.
-    fn run_until(&mut self, time: u64) -> PyResult<PyRunOutcome> {
-        let sim = self.ensure_built()?;
-        catch_engine_panic(|| sim.run_until(time))?;
-        self.finished_run_outcome()
+    fn run_until(&mut self, py: Python<'_>, time: u64) -> PyResult<PyRunOutcome> {
+        self.run_in_slices(py, Some(time), false)
     }
 
     /// Runs until an agent yields, `max_time` is reached, or the run halts.
@@ -1175,11 +1226,8 @@ impl PySimulation {
     ///
     /// As `run`.
     #[pyo3(signature = (max_time=None))]
-    fn run_until_yield(&mut self, max_time: Option<u64>) -> PyResult<PyRunOutcome> {
-        let sim = self.ensure_built()?;
-        let outcome = catch_engine_panic(|| sim.run_until_yield(max_time))?;
-        self.take_callback_error()?;
-        Ok(outcome.into())
+    fn run_until_yield(&mut self, py: Python<'_>, max_time: Option<u64>) -> PyResult<PyRunOutcome> {
+        self.run_in_slices(py, max_time, true)
     }
 
     /// Deep-clones the simulation snapshot for independent counterfactual

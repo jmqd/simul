@@ -64,3 +64,5 @@ assert branch_b.agent("actor").reward > branch_a.agent("actor").reward
 - An exception raised in `on_message` or `on_tick` ends the run after that tick
   and is raised by the run method. A run past tick `2**64 - 1` raises
   `RuntimeError` and leaves `mode` at `"failed"`.
+- Ctrl-C also stops runs that execute no Python agents. Such a run pauses
+  between ticks, and calling a run method again continues it.
