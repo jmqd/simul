@@ -204,8 +204,8 @@ impl SimulationTrace {
     /// Perfetto UI (`https://ui.perfetto.dev`) and `chrome://tracing`.
     ///
     /// Each agent is emitted as a labeled thread track with instant lifecycle
-    /// markers, complete (`X`) duration slices for sleep intervals, and
-    /// `queue_depth` counter tracks.
+    /// markers, complete (`X`) duration slices for sleep intervals, and a
+    /// `queue_depth` counter track of its own.
     ///
     /// # Errors
     ///
@@ -354,9 +354,13 @@ fn append_perfetto_event_and_metrics(
     out.push_str(",\n");
     format_perfetto_event(event, escaped_names, out);
     if let Some(depth) = queue_depth_of(&event.kind) {
+        // Counters belong to the process, not the thread: without an `id`,
+        // `chrome://tracing` merges every agent's into one.
         out.push_str(",\n{\"name\":\"queue_depth\",\"cat\":\"metrics\",\"ph\":\"C\",\"ts\":");
         push_u64(out, event.time);
         out.push_str(",\"pid\":1,\"tid\":");
+        push_usize(out, event.agent.index());
+        out.push_str(",\"id\":");
         push_usize(out, event.agent.index());
         out.push_str(",\"args\":{");
         out.push_str(escaped_name(escaped_names, event.agent));
@@ -866,6 +870,54 @@ mod tests {
         assert!(perfetto.contains(r#""thread_name""#));
         assert!(perfetto.contains(r#""queue_depth""#));
         assert!(perfetto.contains(r#""ph":"X","ts":1,"dur":4"#));
+    }
+
+    /// The text between `start` and the next `end` in `line`.
+    fn between<'a>(line: &'a str, start: &str, end: &str) -> Option<&'a str> {
+        line.split_once(start)?
+            .1
+            .split_once(end)
+            .map(|(text, _)| text)
+    }
+
+    #[test]
+    fn perfetto_counters_track_each_agents_queue_apart() {
+        use crate::Halt;
+        use crate::agent::{periodic_consumer, periodic_producer};
+
+        let mut sim = Simulation::<()>::builder(Halt::AtTime(10))
+            .trace(true)
+            .agents([
+                periodic_producer("north-door", 2, "north-desk"),
+                periodic_producer("south-door", 3, "south-desk"),
+                periodic_consumer("north-desk", 1),
+                periodic_consumer("south-desk", 1),
+            ])
+            .build()
+            .expect("unique names");
+        sim.run();
+        let export = sim.take_trace().expect("tracing is on").to_perfetto_json();
+
+        // Name and `id` identify a counter; the key in `args` is its series.
+        let mut counters: Vec<_> = export
+            .lines()
+            .filter(|line| line.contains(r#""ph":"C""#))
+            .map(|line| {
+                (
+                    between(line, r#""id":"#, ","),
+                    between(line, r#""args":{"#, ":"),
+                )
+            })
+            .collect();
+        counters.sort_unstable();
+        counters.dedup();
+        assert_eq!(
+            vec![
+                (Some("2"), Some(r#""north-desk""#)),
+                (Some("3"), Some(r#""south-desk""#)),
+            ],
+            counters
+        );
     }
 
     #[test]
