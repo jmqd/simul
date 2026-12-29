@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
@@ -1486,13 +1486,25 @@ fn validate_py_sequence(obj: &Bound<'_, PyAny>) -> PyResult<()> {
     Ok(())
 }
 
+/// Longest sequence for which room is reserved before reading it, since
+/// `__len__` may claim any length.
+const MAX_LEN_HINT: usize = 1 << 20;
+
 /// Capacity hint for streaming `seq`: its length, or 0 for `str` and unsized objects.
 fn len_hint(seq: &Bound<'_, PyAny>) -> usize {
     if seq.is_instance_of::<PyString>() {
         0
     } else {
-        seq.len().unwrap_or(0)
+        seq.len().unwrap_or(0).min(MAX_LEN_HINT)
     }
+}
+
+/// Raises `MemoryError` if `count` values of `T` cannot be allocated, where
+/// allocating them would panic or abort the process.
+fn check_allocatable<T>(count: usize) -> PyResult<()> {
+    Vec::<T>::new()
+        .try_reserve_exact(count)
+        .map_err(|err| PyMemoryError::new_err(err.to_string()))
 }
 
 /// Exact `list` or `tuple` whose items can be read as borrowed pointers
@@ -2337,6 +2349,13 @@ impl PyMixedCrossEntropyOptimizer {
         learning_rate: f64,
     ) -> PyResult<Self> {
         let kinds: Vec<MixedDimension> = dimensions.into_iter().map(|d| d.inner).collect();
+
+        for kind in &kinds {
+            if let MixedDimension::Categorical { categories, .. } = kind {
+                check_allocatable::<f64>(*categories)?;
+            }
+        }
+
         let config = MixedCrossEntropyConfig::new(kinds.clone())
             .with_elite_fraction(elite_fraction)
             .with_learning_rate(learning_rate);
@@ -2355,6 +2374,7 @@ impl PyMixedCrossEntropyOptimizer {
         rng: &mut PyTrialRng,
         count: usize,
     ) -> PyResult<Py<PyList>> {
+        check_allocatable::<Py<PyList>>(count)?;
         let list = PyList::new(
             py,
             (0..count).map(|_| {
@@ -2380,7 +2400,8 @@ impl PyMixedCrossEntropyOptimizer {
             validate_py_sequence(scores)?;
             let mut pts_iter = points.try_iter()?;
             let mut sc_iter = scores.try_iter()?;
-            let mut out = Vec::with_capacity(points.len().unwrap_or(0));
+            let mut out = Vec::with_capacity(len_hint(points));
+
             loop {
                 match (pts_iter.next(), sc_iter.next()) {
                     (Some(pt_obj), Some(sc_obj)) => {
@@ -2501,6 +2522,7 @@ impl PyParetoArchive {
 #[pyfunction(name = "sample_bounded")]
 #[allow(clippy::needless_pass_by_value)]
 fn py_sample_bounded(seed: u64, budget: usize, bounds: Vec<(f64, f64)>) -> PyResult<Vec<Vec<f64>>> {
+    check_allocatable::<Vec<f64>>(budget)?;
     sample_bounded(MasterSeed::from_u64(seed), budget, &bounds).map_err(value_err)
 }
 
@@ -2512,6 +2534,7 @@ fn py_sample_latin_hypercube(
     samples: usize,
     bounds: Vec<(f64, f64)>,
 ) -> PyResult<Vec<Vec<f64>>> {
+    check_allocatable::<Vec<f64>>(samples)?;
     sample_latin_hypercube(MasterSeed::from_u64(seed), samples, &bounds).map_err(value_err)
 }
 

@@ -371,6 +371,23 @@ class TestSimulBindings(unittest.TestCase):
         self.assertEqual(sink.received, ["first"])
         self.assertGreater(sink.churn, 1000)
 
+    def test_impossible_sizes_raise_memory_error(self):
+        huge = 2**62
+        bounds = [(0.0, 1.0)]
+        rng = simul.TrialRng(0)
+        coin = [simul.MixedDimension.categorical(2)]
+        optimizer = simul.MixedCrossEntropyOptimizer(coin)
+        for call in (
+            lambda: simul.sample_bounded(0, huge, bounds),
+            lambda: simul.sample_latin_hypercube(0, huge, bounds),
+            lambda: optimizer.ask_batch(rng, huge),
+            lambda: simul.MixedCrossEntropyOptimizer(
+                [simul.MixedDimension.categorical(huge)]
+            ),
+        ):
+            with self.assertRaises(MemoryError):
+                call()
+
     def test_rejected_observation_names_its_cause_once(self):
         with self.assertRaises(ValueError) as raised:
             simul.ScalarSummary.from_values([1.0, float("nan")])
