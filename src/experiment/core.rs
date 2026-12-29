@@ -1034,14 +1034,10 @@ impl SeedDeriver {
     /// the first block at once, since a known position makes that cheaper.
     #[inline(never)]
     fn proposal_rng<const FIELDS: usize>(self, fields: [u64; FIELDS]) -> TrialRng {
-        let DerivedSeed(key) = self.block_seed(&PROPOSAL_PREFIX, fields);
-        let start = BlockPosition {
-            key,
-            stream: 0,
-            block: 0,
-        };
+        let mut rng = self.block_seed(&PROPOSAL_PREFIX, fields).rng();
+        rng.0.advance();
 
-        TrialRng::from_first_block(start, chacha12_block(start))
+        rng
     }
 
     /// Visits the streams of eight proposals, whose seeds and first blocks are

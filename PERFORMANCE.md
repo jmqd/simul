@@ -76,9 +76,10 @@
   `sample_bounded` retired 4% more instructions.
 - Reading the `ChaCha` key by byte index can compile to 32 single-byte loads,
   8-12% more instructions on short streams; copy each word whole.
-- Proposal seeds are derived eight at a time. The rest of a batch computes its
-  first cipher block at once too; left to the first draw, `ask(1)` took 13%
-  more cycles.
+- `chacha12_block` must keep a single caller on aarch64. A second one, for the
+  proposals left over from a batch of eight, kept it out of line everywhere:
+  agents that draw retired 2% more instructions and `exp/run_serial_4096` 1%
+  more. Those proposals go through `Keystream::advance` instead.
 - Sorting quantile samples by integer keys saved 12-15% above 10,000 samples
   but cost 44% at 1,000. Computing streams ahead for agents that draw at uneven
   intervals saved 1% of instructions at best and no cycles.
