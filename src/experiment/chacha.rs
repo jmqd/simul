@@ -66,7 +66,10 @@ impl BlockPosition {
         input[..4].copy_from_slice(&CHACHA_CONSTANTS);
 
         for (word, bytes) in input[4..12].iter_mut().zip(self.key.chunks_exact(4)) {
-            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            // Read by index, the bytes can end up loaded and stored one by one.
+            let mut whole = [0; 4];
+            whole.copy_from_slice(bytes);
+            *word = u32::from_le_bytes(whole);
         }
 
         input[12..14].copy_from_slice(&halves(self.block));

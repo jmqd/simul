@@ -734,12 +734,21 @@ impl Keystream {
 
             let filled = self.computed().map_or(0, |(words, next)| {
                 let words = &words[*next..];
+                let used = words.len().min(destination.len().div_ceil(4));
+                let mut whole = destination.chunks_exact_mut(4);
+                let partial_word = words[..used].get(whole.len());
 
-                for (bytes, word) in destination.chunks_mut(4).zip(words) {
+                // Whole words apart from a partial one, so that the loop
+                // compiles to a block copy.
+                for (bytes, word) in whole.by_ref().zip(words) {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+
+                if let Some(word) = partial_word {
+                    let bytes = whole.into_remainder();
                     bytes.copy_from_slice(&word.to_le_bytes()[..bytes.len()]);
                 }
 
-                let used = words.len().min(destination.len().div_ceil(4));
                 *next += used;
 
                 destination.len().min(4 * used)
