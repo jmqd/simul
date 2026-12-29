@@ -406,7 +406,7 @@ impl PostgresAgent {
         if audit {
             let mut recorder = self.recorder.borrow_mut();
             for &(lsn, table) in &self.scratch_order {
-                recorder.committed(table, lsn);
+                recorder.committed(table, lsn, self.open[table].rows);
             }
         }
         for &(_, table) in &self.scratch_order {
@@ -624,7 +624,7 @@ impl PostgresAgent {
                                     },
                                 )),
                                 commits: if completes { record.commits } else { 0 },
-                                end_lsn: if completes { record.end_lsn } else { 0 },
+                                end_lsn: record.end_lsn,
                                 commit_tick: record.commit_tick,
                             };
                             send_tracked(&mut self.net, conn, Unit::Wal(chunk));

@@ -90,8 +90,9 @@ pub(crate) struct RowGroup {
     pub(crate) table: usize,
     pub(crate) commit_tick: Tick,
     pub(crate) rows: u64,
-    /// The commit LSN, or zero for a slice of a transaction committed later.
     pub(crate) lsn: u64,
+    /// Whether the commit is in this group, not in a later slice.
+    pub(crate) commits: bool,
 }
 
 /// A CDC write the destination has not finished: parts outstanding, the
@@ -143,12 +144,33 @@ pub(crate) struct Recorder {
     audit: Option<DeliveryAudit>,
 }
 
-/// Transaction groups committed on the source and made durable at the
-/// destination, compared after a drain to prove no commit was lost.
+/// Transaction groups committed on the source, with their rows, and those made
+/// durable at the destination, compared after a drain to prove no commit was
+/// lost.
 #[derive(Clone, Debug, Default)]
 struct DeliveryAudit {
-    committed: std::collections::BTreeSet<(usize, u64)>,
+    committed: std::collections::BTreeMap<(usize, u64), u64>,
     durable: std::collections::BTreeSet<(usize, u64)>,
+    applied_rows: u64,
+}
+
+/// What an audited run owed the destination and what arrived.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read by the delivery law tests; sweeps skip the audit"
+    )
+)]
+pub(crate) struct Delivery {
+    /// Transaction groups committed, and how many never became durable.
+    pub(crate) committed: usize,
+    pub(crate) lost: usize,
+    /// Rows in those groups, and rows made durable without counting as
+    /// replayed.
+    pub(crate) committed_rows: u64,
+    pub(crate) applied_rows: u64,
 }
 
 impl Recorder {
@@ -164,9 +186,9 @@ impl Recorder {
         }))
     }
 
-    pub(crate) fn committed(&mut self, table: usize, lsn: u64) {
+    pub(crate) fn committed(&mut self, table: usize, lsn: u64, rows: u64) {
         if let Some(audit) = self.audit.as_mut() {
-            audit.committed.insert((table, lsn));
+            audit.committed.insert((table, lsn), rows);
         }
     }
 
@@ -176,18 +198,21 @@ impl Recorder {
         if let Some(audit) = self.audit.as_mut() {
             audit
                 .committed
-                .retain(|&(owner, lsn)| owner != table || lsn > snapshot);
+                .retain(|&(owner, lsn), _| owner != table || lsn > snapshot);
         }
     }
 
-    /// Committed transaction groups and how many of them never became
-    /// durable, or `None` when the run was not audited.
-    pub(crate) fn delivery(&self) -> Option<(usize, usize)> {
-        self.audit.as_ref().map(|audit| {
-            (
-                audit.committed.len(),
-                audit.committed.difference(&audit.durable).count(),
-            )
+    /// The delivery audit's result, or `None` when the run was not audited.
+    pub(crate) fn delivery(&self) -> Option<Delivery> {
+        self.audit.as_ref().map(|audit| Delivery {
+            committed: audit.committed.len(),
+            lost: audit
+                .committed
+                .keys()
+                .filter(|group| !audit.durable.contains(group))
+                .count(),
+            committed_rows: audit.committed.values().sum(),
+            applied_rows: audit.applied_rows,
         })
     }
 
@@ -225,17 +250,24 @@ impl Recorder {
     }
 
     fn durable(&mut self, group: RowGroup, durable_at: Tick) {
-        if let (Some(audit), true) = (self.audit.as_mut(), group.lsn != 0) {
+        if let (Some(audit), true) = (self.audit.as_mut(), group.commits) {
             audit.durable.insert((group.table, group.lsn));
         }
         let highest = &mut self.highest_durable_lsn[group.table];
-        if group.lsn != 0 {
-            if group.lsn <= *highest {
-                self.rows_replayed += group.rows;
-                return;
-            }
+
+        if group.lsn <= *highest {
+            self.rows_replayed += group.rows;
+            return;
+        }
+
+        if group.commits {
             *highest = group.lsn;
         }
+
+        if let Some(audit) = self.audit.as_mut() {
+            audit.applied_rows += group.rows;
+        }
+
         self.latest_durable_commit = self.latest_durable_commit.max(group.commit_tick);
         if group.commit_tick >= self.warmup {
             self.latency.record(

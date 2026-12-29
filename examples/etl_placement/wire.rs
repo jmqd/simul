@@ -68,7 +68,8 @@ pub(crate) struct WalChunk {
     /// Transactions whose commit record ends this chunk; zero for a slice that
     /// stops mid-record.
     pub(crate) commits: u64,
-    /// The commit end LSN when `commits > 0`.
+    /// The record's commit end LSN, on every slice of it: pgoutput's Begin
+    /// message announces the LSN before the rows.
     pub(crate) end_lsn: u64,
     /// Rows-weighted mean commit time.
     pub(crate) commit_tick: u64,

@@ -378,10 +378,8 @@ impl LoopEnv<'_> {
             LoopId::Apply => usize::try_from(chunk.table)
                 .ok()
                 .and_then(|table| self.apply_from.get(table).copied().flatten())
-                .is_some_and(|from| chunk.end_lsn == 0 || chunk.end_lsn > from),
-            LoopId::Catchup(_) => {
-                lp.table == Some(chunk.table) && (chunk.end_lsn == 0 || chunk.end_lsn <= lp.until)
-            }
+                .is_some_and(|from| chunk.end_lsn > from),
+            LoopId::Catchup(_) => lp.table == Some(chunk.table) && chunk.end_lsn <= lp.until,
         }
     }
 
@@ -975,6 +973,7 @@ impl EtlAgent {
                                 commit_tick: chunk.commit_tick,
                                 rows: chunk.rows,
                                 lsn: chunk.end_lsn,
+                                commits: chunk.commits > 0,
                             });
                         }
                         if lp.filling.decoded >= target {

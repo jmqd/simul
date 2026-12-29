@@ -35,7 +35,7 @@ mod time;
 mod wire;
 
 use config::{Config, Durability, Placement, TableSpec};
-use metrics::{Recorder, SharedRecorder};
+use metrics::{Delivery, Recorder, SharedRecorder};
 use net::{FaultPlan, Peer, Window};
 use rng::Rng;
 use simul::agent::AgentInitializer;
@@ -75,8 +75,8 @@ struct Outcome {
     copy_mb_per_s: f64,
     blocked_s: f64,
     recovery_s: f64,
-    /// Committed transaction groups and how many never became durable;
-    /// `None` unless the run was audited.
+    /// What the destination received of what was committed; `None` unless the
+    /// run was audited.
     #[cfg_attr(
         not(test),
         expect(
@@ -84,7 +84,7 @@ struct Outcome {
             reason = "read by the delivery law test; sweeps skip the audit"
         )
     )]
-    delivery: Option<(usize, usize)>,
+    delivery: Option<Delivery>,
     events: Vec<(Tick, String)>,
 }
 
@@ -935,8 +935,10 @@ mod tests {
     }
 
     /// Copies `tables` tables of `rows` rows under load, then drains; checks
-    /// that every group committed after its table's snapshot became durable.
+    /// that every group committed after its table's snapshot became durable,
+    /// each row once unless a fault replayed it.
     fn assert_sync_loses_nothing(tables: usize, rows: u64, faults: FaultPlan) {
+        let faultless = faults.first_fault().is_none();
         let mut config = Config::baseline(Placement::WithSource);
         config.copy_tables = vec![
             TableSpec {
@@ -959,17 +961,21 @@ mod tests {
             for record in records {
                 let Ok(outcome) = record.result;
 
-                let Some((committed, lost)) = outcome.delivery else {
+                let Some(delivery) = outcome.delivery else {
                     panic!("the run was audited");
                 };
 
-                assert!(committed > 100, "only {committed} groups committed");
-                assert_eq!(
-                    lost,
-                    0,
-                    "{} lost {lost} of {committed} groups committed after the snapshots",
-                    placement.label()
-                );
+                assert!(delivery.committed > 100, "too little load: {delivery:?}");
+                assert_eq!(delivery.lost, 0, "{}: {delivery:?}", placement.label());
+
+                if faultless {
+                    assert_eq!(
+                        delivery.applied_rows,
+                        delivery.committed_rows,
+                        "{}",
+                        placement.label()
+                    );
+                }
             }
         }
     }
@@ -1030,19 +1036,26 @@ mod tests {
         for (name, placement, records) in run_scenarios(&scenarios, 2) {
             for record in records {
                 let Ok(outcome) = record.result;
-                let Some((committed, lost)) = outcome.delivery else {
+
+                let Some(delivery) = outcome.delivery else {
                     panic!("{name} ran without the delivery audit");
                 };
-                assert!(
-                    committed > 1_000,
-                    "{name}: only {committed} groups committed"
-                );
+
+                assert!(delivery.committed > 1_000, "{name}: {delivery:?}");
                 assert_eq!(
-                    lost,
+                    delivery.lost,
                     0,
-                    "{name} at {} lost {lost} of {committed} committed groups (replication {:?})",
+                    "{name} at {}: {delivery:?} (replication {:?})",
                     placement.label(),
                     record.key.replication(),
+                );
+                // A fault may strike between two writes of one commit, whose
+                // first rows are then written again without counting as
+                // replayed.
+                assert!(
+                    delivery.applied_rows - delivery.committed_rows < 100,
+                    "{name} at {}: {delivery:?}",
+                    placement.label(),
                 );
             }
         }
