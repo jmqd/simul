@@ -24,7 +24,9 @@ use crate::config::{BulkheadMode, MAX_FAST_MS, MAX_RPC_MS, MAX_SLOW_MS, PoolingM
 
 /// Maximum queued incoming requests held by `AppServer` before fast 503 load shedding.
 const APP_BACKLOG_CAP: usize = 1024;
-/// Post-measurement drain tail so late arrivals finish before `Halt::AtTime`.
+/// Time between the last measured arrival and `Halt::AtTime`. It lets a healthy
+/// pool finish every measured request; a thrashing one leaves some unfinished,
+/// which lowers its success rate and leaves its longest latencies unseen.
 const DRAIN_MARGIN_MS: DiscreteTime = 500;
 /// Zero-contention message-hop round-trip (`app -> pool -> app`) subtracted from pool wait.
 const POOL_HOP_OVERHEAD_MS: DiscreteTime = 2;

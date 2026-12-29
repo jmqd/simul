@@ -247,8 +247,8 @@ set arrow 2 from 30, 93.5 to 30, 100.85 nohead dt 2 lw 1.2 lc rgb TEAL back
 set object 1 rect from 14, 99.0 to 30, 100.85 fc rgb TEAL fs transparent solid 0.12 noborder behind
 
 set label 1 "Target SLO Zone\n(<30ms, ≥99%)" at 14.8, 100.38 left font "Helvetica,9" tc rgb "#115e59" front
-set label 2 "split(3), P=20\n23.2ms, 99.2%" at 56, 97.6 left font "Helvetica,9" tc rgb "#0f172a"
-set arrow 3 from 54, 97.85 to 24.8, 99.10 lw 1.15 lc rgb NAVY head filled size screen 0.008,20
+set label 2 "split(3), P=29\n23.6ms, 99.2%" at 56, 97.6 left font "Helvetica,9" tc rgb "#0f172a"
+set arrow 3 from 54, 97.85 to 25.2, 99.10 lw 1.15 lc rgb NAVY head filled size screen 0.008,20
 set label 3 "split(4), P=27\n29.3ms, 99.6%" at 48, 100.42 left font "Helvetica,9" tc rgb "#0f172a"
 set arrow 4 from 46, 100.28 to 30.8, 99.65 lw 1.15 lc rgb NAVY head filled size screen 0.008,20
 set label 4 "shared, P=27\n230ms, 100%" at 225, 99.32 center font "Helvetica,9" tc rgb SLATE
