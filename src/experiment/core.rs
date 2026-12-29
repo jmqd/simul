@@ -146,7 +146,11 @@ const fn blake3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize,
 }
 
 /// One `BLAKE3` round (4 column mixes followed by 4 diagonal mixes).
-#[inline]
+#[allow(
+    clippy::inline_always,
+    reason = "out of line, every round looks up its schedule and moves the state through memory"
+)]
+#[inline(always)]
 const fn blake3_round(state: &mut [u32; 16], msg: &[u32; 16], round: usize) {
     let s = BLAKE3_MSG_SCHEDULE[round];
     blake3_g(state, 0, 4, 8, 12, msg[s[0]], msg[s[1]]);
@@ -160,7 +164,11 @@ const fn blake3_round(state: &mut [u32; 16], msg: &[u32; 16], round: usize) {
 }
 
 /// Compresses one chunk-0 `BLAKE3` block in place into `cv`.
-#[inline]
+#[allow(
+    clippy::inline_always,
+    reason = "constant prefixes must fold into the rounds"
+)]
+#[inline(always)]
 const fn blake3_compress_chunk0(cv: &mut [u32; 8], msg: &[u32; 16], block_len: u32, flags: u32) {
     let mut state = [
         cv[0],
