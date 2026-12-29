@@ -261,7 +261,19 @@ impl std::error::Error for CliError {}
 /// Parses `std::env::args()` into a validated [`CliConfig`].
 pub(crate) fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliConfig, CliError> {
     let mut cfg = CliConfig::default();
-    let mut iter = args.into_iter().skip(1);
+    let args: Vec<String> = args.into_iter().skip(1).collect();
+
+    // Presets go first, so an explicit flag wins wherever it stands.
+    if args.iter().any(|arg| arg == "--quick") {
+        cfg.reps = 8;
+        cfg.spec.workload.horizon_ms = 6_000;
+        cfg.spec.workload.warmup_ms = 1_000;
+        cfg.spec.workload.burst_start_ms = 2_500;
+        cfg.spec.workload.burst_end_ms = 3_800;
+    }
+
+    let mut iter = args.into_iter();
+
     while let Some(flag) = iter.next() {
         apply_flag(&mut cfg, &flag, &mut iter)?;
     }
@@ -277,13 +289,7 @@ fn apply_flag(
 ) -> Result<(), CliError> {
     match flag {
         "-h" | "--help" => cfg.show_help = true,
-        "--quick" => {
-            cfg.reps = 8;
-            cfg.spec.workload.horizon_ms = 6_000;
-            cfg.spec.workload.warmup_ms = 1_000;
-            cfg.spec.workload.burst_start_ms = 2_500;
-            cfg.spec.workload.burst_end_ms = 3_800;
-        }
+        "--quick" => {}
         "--scenario" => cfg.scenario = parse_scenario(&next_arg(flag, iter)?)?,
         "--reps" => cfg.reps = parse_next(flag, iter)?,
         "--seed" => cfg.seed = parse_next(flag, iter)?,
@@ -484,6 +490,14 @@ mod tests {
                     "{flag} {value} was accepted"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn explicit_flags_override_quick_in_any_order() {
+        for args in ["--quick --reps 4", "--reps 4 --quick"] {
+            let parsed = parse(args).map(|cfg| (cfg.reps, cfg.spec.workload.horizon_ms));
+            assert!(matches!(parsed, Ok((4, 6_000))), "{args}: {parsed:?}");
         }
     }
 }
