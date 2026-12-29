@@ -1594,6 +1594,63 @@ fn delayed_messages_to_unknown_identities_count_as_sent_but_never_fly() {
     );
 }
 
+/// Sends a message to an identity outside the simulation and takes it back in
+/// the same callback.
+#[derive(Clone, Debug)]
+struct RetractFromNobody {
+    delay: simul::DiscreteTime,
+}
+
+impl Agent<u8> for RetractFromNobody {
+    fn on_tick(&mut self, ctx: &mut AgentContext<'_, u8>) {
+        let timer = ctx.send_after(self.delay, AgentId::new(7), 1);
+        ctx.cancel_timer(timer);
+    }
+}
+
+#[test]
+fn cancelling_a_send_to_nobody_does_not_hide_it_from_the_policy() {
+    use simul::UnknownDestinationPolicy;
+    use simul::trace::TraceEventKind;
+
+    for delay in [1, 2] {
+        let build = |policy| {
+            Simulation::builder(Halt::AtTime(3))
+                .agent(AgentInitializer::proactive(
+                    "sender",
+                    RetractFromNobody { delay },
+                ))
+                .unknown_destination_policy(policy)
+                .trace(true)
+                .build_or_panic()
+        };
+
+        let mut dropped = build(UnknownDestinationPolicy::Drop);
+        dropped.run();
+        assert_eq!(3, dropped.unknown_destination_count(), "delay {delay}");
+        // The message never flew, so there was nothing to cancel.
+        assert!(dropped.trace().is_some_and(|trace| {
+            trace
+                .events()
+                .iter()
+                .all(|event| !matches!(event.kind, TraceEventKind::TimerCancelled { .. }))
+        }));
+
+        let mut halted = build(UnknownDestinationPolicy::Halt);
+        halted.run();
+        assert_eq!(
+            Some("unknown destination sent by 'sender' at tick 0"),
+            halted.halt_reason(),
+            "delay {delay}"
+        );
+
+        let mut panicked = build(UnknownDestinationPolicy::Panic);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| panicked.run()));
+        assert!(outcome.is_err(), "delay {delay}");
+        assert_eq!(SimulationMode::Failed, panicked.mode());
+    }
+}
+
 #[test]
 fn find_agent_and_all_agents_inspect_agents_by_reference() {
     let mut simulation = Simulation::<()>::builder(Halt::AtTime(3))

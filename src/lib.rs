@@ -2109,19 +2109,22 @@ impl<M> Simulation<M> {
                         if trace_active {
                             record_trace_sent(&mut self.trace, time, handle, &message, next_time);
                         }
-                        if let Some(canceller) = canceller_of(&cancelled_next_tick, timer) {
-                            if trace_active {
-                                let kind = TraceEventKind::TimerCancelled { timer };
-                                self.record_trace(canceller, kind);
+
+                        if let Some(destination) = message.destination {
+                            if let Some(canceller) = canceller_of(&cancelled_next_tick, timer) {
+                                if trace_active {
+                                    let kind = TraceEventKind::TimerCancelled { timer };
+                                    self.record_trace(canceller, kind);
+                                }
+                            } else {
+                                self.deliver(
+                                    destination,
+                                    message,
+                                    schedule.as_deref_mut(),
+                                    next_time,
+                                    trace_active,
+                                );
                             }
-                        } else if let Some(destination) = message.destination {
-                            self.deliver(
-                                destination,
-                                message,
-                                schedule.as_deref_mut(),
-                                next_time,
-                                trace_active,
-                            );
                         } else if let Some(reason) = self.handle_unknown_destination(handle, time) {
                             interrupt.get_or_insert(reason);
                         }
