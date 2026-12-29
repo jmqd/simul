@@ -701,7 +701,9 @@ impl PostgresAgent {
                     let room = (send_buffer - self.net.buffered(conn)).max(0.0);
                     let bytes = (copy.carry + copy_rate).min(room).min(copy.bytes_left);
                     copy.carry = (copy.carry + copy_rate - bytes).min(copy_rate);
-                    if bytes <= 0.0 {
+
+                    // An empty partition has nothing to send but its end.
+                    if bytes <= 0.0 && copy.bytes_left > 0.0 {
                         next_due = 0;
                         continue;
                     }

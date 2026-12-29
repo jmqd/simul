@@ -980,6 +980,12 @@ mod tests {
         assert_sync_loses_nothing(2, 2_000, FaultPlan::default());
     }
 
+    /// A small table has fewer rows than the copy has partitions.
+    #[test]
+    fn a_table_with_empty_partitions_finishes_copying() {
+        assert_sync_loses_nothing(1, 3, FaultPlan::default());
+    }
+
     #[test]
     fn a_copy_that_ends_while_apply_restarts_loses_no_committed_transaction() {
         assert_sync_loses_nothing(
