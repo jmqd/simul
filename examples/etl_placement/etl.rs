@@ -178,6 +178,8 @@ struct StreamLoop {
     credited: f64,
     last_credit_at: Tick,
     received_lsn: u64,
+    /// The newest commit of which any row was read.
+    read_lsn: u64,
     carry: f64,
     filling: Batch,
     queued: Option<Batch>,
@@ -951,6 +953,8 @@ impl EtlAgent {
                     }
                     Unit::Wal(chunk) => {
                         budget -= chunk.rows as f64;
+                        lp.read_lsn = chunk.end_lsn;
+
                         if chunk.commits > 0 {
                             lp.received_lsn = lp.received_lsn.max(chunk.end_lsn);
                         }
@@ -1232,7 +1236,12 @@ impl EtlAgent {
                 }
             }
             Phase::Finishing => {
-                let until = entry.snapshot_lsn.max(self.apply.lp.received_lsn);
+                // The apply loop may be halfway through a commit whose first
+                // rows it skipped, so the catch-up must include that commit.
+                let until = entry
+                    .snapshot_lsn
+                    .max(self.apply.lp.received_lsn)
+                    .max(self.apply.lp.read_lsn);
                 entry.phase = Phase::Catchup;
                 entry.lp = StreamLoop {
                     table: Some(entry.table as u64),
