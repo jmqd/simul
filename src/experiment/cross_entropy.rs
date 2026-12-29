@@ -787,7 +787,11 @@ fn circular_mean<const N: usize>(
             let (sine, cosine) = (offset * TAU).sin_cos();
             (sines + sine, cosines + cosine)
         });
-    if sine_sum.hypot(cosine_sum) <= f64::EPSILON * elites.len() as f64 {
+    // Coordinates such as 1/24 are rounded, so elites that balance leave a
+    // resultant of a few ulps, whose direction is noise.
+    let tolerance = (f64::EPSILON * elites.len() as f64).max(1.0e-12);
+
+    if sine_sum.hypot(cosine_sum) <= tolerance {
         fallback
     } else {
         normalize(
@@ -1327,6 +1331,26 @@ mod tests {
 
         assert_close(search.mean()[0], 0.25, f64::EPSILON);
         assert_close(search.standard_deviation()[0], 0.25, f64::EPSILON);
+    }
+
+    #[test]
+    fn balanced_elites_at_rounded_coordinates_keep_the_circular_mean() {
+        let balanced: [&[f64]; 2] = [&[0.07, 0.57], &[1.0 / 24.0, 9.0 / 24.0, 17.0 / 24.0]];
+
+        for points in balanced {
+            let mut search = optimizer(
+                CrossEntropyConfig::new([0.3], [0.2])
+                    .with_dimensions([CrossEntropyDimension::Circular])
+                    .with_elite_fraction(1.0)
+                    .with_learning_rate(1.0),
+            );
+            let mut samples: Vec<_> = points
+                .iter()
+                .map(|&point| CrossEntropySample::new([point], 1.0))
+                .collect();
+            assert!(matches!(search.tell(&mut samples), Ok(Some(_))));
+            assert_close(search.mean()[0], 0.3, 1.0e-12);
+        }
     }
 
     #[test]
