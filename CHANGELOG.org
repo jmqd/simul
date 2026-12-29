@@ -25,8 +25,8 @@ are cycles on an Apple M2 Max.
 Both cross-entropy optimizers keep the old mean of a circular dimension when
 elites balance around it; rounding used to move it. The mixed optimizer also
 reports means inside their bounds, never draws a category whose probability is
-zero, and caps deviations far wider than a dimension, which used to turn every
-sample into a bound.
+zero, and caps deviations far wider than a dimension, which used to turn nearly
+every sample into a bound.
 
 Pareto selection treats =-0.0= and =0.0= as equal objectives, and crowding
 distances and the 2D hypervolume stay exact when an objective's span exceeds
