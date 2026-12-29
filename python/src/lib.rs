@@ -780,7 +780,7 @@ impl PyCustomAgent {
 
                 let py_ctx =
                     self.acquire_ctx(py, id, tick, queue_len, seed, stream_root, actions_buf)?;
-                self.call_agent(py, name, &py_ctx, msg)?;
+                let called = self.call_agent(py, name, &py_ctx, msg);
                 let (next_calls, next_timer, next_root, actions) = {
                     let mut borrowed = py_ctx.borrow_mut(py);
                     (
@@ -790,6 +790,9 @@ impl PyCustomAgent {
                         std::mem::take(&mut borrowed.actions),
                     )
                 };
+                // Only after taking the actions, whose payloads would stay in a
+                // context that the agent or the traceback keeps.
+                called?;
 
                 if py_refcnt(py, &py_ctx) == 1 {
                     py_ctx.borrow_mut(py).rng = None;

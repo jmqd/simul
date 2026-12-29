@@ -333,6 +333,23 @@ class TestSimulBindings(unittest.TestCase):
         gc.collect()
         self.assertIsNone(alive())
 
+    def test_agent_that_keeps_the_context_of_a_failed_callback_is_collected(self):
+        class Keeper:
+            def on_tick(self, ctx):
+                self.ctx = ctx
+                ctx.send_to(ctx.id, self)
+                raise ValueError("boom")
+
+        agent = Keeper()
+        sim = simul.Simulation(halt_time=5)
+        sim.add_agent("keeper", agent, proactive=True)
+        with self.assertRaises(ValueError):
+            sim.run()
+        alive = weakref.ref(agent)
+        del agent, sim
+        gc.collect()
+        self.assertIsNone(alive())
+
     def test_pareto_payload_that_refers_to_its_archive_is_garbage_collected(self):
         class Study:
             pass
