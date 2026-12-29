@@ -22,7 +22,7 @@ const WRITE_FLUSH_THRESHOLD: usize = 8 * 1024;
 const UNKNOWN_JSON_NAME: &str = "\"unknown\"";
 
 /// Two-digit base-10 lookup table for fast integer formatting.
-const DEC_DIGITS_LUT: &[u8; 200] = b"\
+const DEC_DIGITS_LUT: &str = "\
 0001020304050607080910111213141516171819\
 2021222324252627282930313233343536373839\
 4041424344454647484950515253545556575859\
@@ -576,31 +576,34 @@ fn push_usize(out: &mut String, value: usize) {
 /// Appends a `u64` in base 10 without invoking `std::fmt` machinery.
 #[inline]
 fn push_u64(out: &mut String, mut value: u64) {
-    if value < 10 {
-        out.push(char::from(b'0' + u8::try_from(value).unwrap_or(0)));
-        return;
-    }
-    let mut buf = [0_u8; 20];
-    let mut pos = buf.len();
+    // Digit pairs after the leading one or two digits, last pair first.
+    let mut pairs = [0_u8; 9];
+    let mut count = 0;
+
     while value >= 100 {
-        let rem = usize::try_from(value.rem_euclid(100)).unwrap_or(0) * 2;
+        pairs[count] = u8::try_from(value.rem_euclid(100)).unwrap_or(0);
         value = value.div_euclid(100);
-        pos -= 2;
-        buf[pos] = DEC_DIGITS_LUT[rem];
-        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+        count += 1;
     }
-    if value >= 10 {
-        let rem = usize::try_from(value).unwrap_or(0) * 2;
-        pos -= 2;
-        buf[pos] = DEC_DIGITS_LUT[rem];
-        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+
+    let lead = u8::try_from(value).unwrap_or(0);
+
+    if lead < 10 {
+        out.push(char::from(b'0' + lead));
     } else {
-        pos -= 1;
-        buf[pos] = b'0' + u8::try_from(value).unwrap_or(0);
+        push_digit_pair(out, lead);
     }
-    if let Ok(digits) = std::str::from_utf8(&buf[pos..]) {
-        out.push_str(digits);
+
+    for &pair in pairs[..count].iter().rev() {
+        push_digit_pair(out, pair);
     }
+}
+
+/// Appends a number below 100 as two digits.
+#[inline]
+fn push_digit_pair(out: &mut String, pair: u8) {
+    let at = usize::from(pair) * 2;
+    out.push_str(&DEC_DIGITS_LUT[at..at + 2]);
 }
 
 /// Appends `value` as a valid RFC 8259 JSON string literal.
