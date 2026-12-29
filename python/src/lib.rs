@@ -32,7 +32,7 @@ use simul_core::experiment::{
     search::{sample_bounded, sample_latin_hypercube, sample_sobol, sample_sobol_scrambled},
 };
 use simul_core::message::Message;
-use simul_core::trace::{ReplayWindow, SimulationTrace, forensic_replay_with_payloads};
+use simul_core::trace::SimulationTrace;
 use simul_core::{
     DiscreteTime, Halt, RunOutcome, Simulation, SimulationMode, UnknownDestinationPolicy,
 };
@@ -1490,16 +1490,25 @@ impl PySimulation {
         start: u64,
         end: Option<u64>,
     ) -> PyResult<String> {
-        let mut cloned = self.clone_snapshot(py)?;
+        // As `forensic_replay_with_payloads`, but in slices, so that signals
+        // are handled.
+        let mut replay = self.clone_snapshot(py)?;
+        let sim = replay.ensure_built()?;
+        drop(sim.take_trace());
 
-        let Some(sim) = cloned.built.take() else {
-            return Err(PyRuntimeError::new_err("simulation not initialized"));
-        };
+        if start > sim.time() {
+            replay.run_in_slices(py, Some(start), false)?;
+        }
 
-        let window = ReplayWindow::new(start, end);
-        let report = catch_engine_panic(|| forensic_replay_with_payloads(sim, window))?;
-        cloned.take_callback_error()?;
-        Ok(report.trace.to_perfetto_json())
+        let sim = replay.ensure_built()?;
+        sim.enable_trace_with_payloads();
+
+        if sim.mode() != SimulationMode::Completed {
+            replay.run_in_slices(py, end, false)?;
+        }
+
+        let trace = replay.ensure_built()?.take_trace().unwrap_or_default();
+        Ok(trace.to_perfetto_json())
     }
 }
 

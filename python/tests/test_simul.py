@@ -2,6 +2,7 @@ import gc
 import json
 import signal
 import threading
+import time
 import unittest
 import weakref
 
@@ -325,6 +326,18 @@ class TestSimulBindings(unittest.TestCase):
         with self.assertRaises(Alarm):
             call_with_alarm(sim.run)
         self.assertEqual(sim.mode, "paused")
+
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX timers")
+    def test_signal_handler_exception_stops_a_forensic_replay(self):
+        ticks = 3 * 10**8
+        sim = simul.Simulation(halt_time=ticks)
+        sim.add_periodic_producer("producer", 1, "consumer")
+        sim.add_periodic_consumer("consumer", 1)
+        started = time.process_time()
+        with self.assertRaises(Alarm):
+            call_with_alarm(lambda: sim.forensic_trace_perfetto(ticks))
+        # The whole replay takes several times as long.
+        self.assertLess(time.process_time() - started, 2)
 
     def test_attribute_error_inside_a_callback_propagates(self):
         sim = simul.Simulation(halt_time=5)
