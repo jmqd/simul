@@ -205,18 +205,22 @@ impl SimulationTrace {
     ///
     /// Each agent is emitted as a labeled thread track with instant lifecycle
     /// markers, complete (`X`) duration slices for sleep intervals, and a
-    /// `queue_depth` counter track of its own.
+    /// `queue_depth` counter track of its own. A sleep that outlasts the last
+    /// recorded event is an unfinished (`B`) slice, which viewers draw up to
+    /// the end of the trace; its `until` argument holds the planned wake-up.
     ///
     /// # Errors
     ///
     /// Returns any underlying I/O error from `writer`.
     pub fn write_perfetto_json(&self, writer: &mut impl io::Write) -> io::Result<()> {
         let escaped_names = self.escaped_agent_names();
+        let last_tick = self.last_tick();
         let mut buf = String::with_capacity(WRITE_FLUSH_THRESHOLD + 256);
         append_perfetto_header(&escaped_names, &mut buf);
 
         for event in &self.events {
-            append_perfetto_event_and_metrics(event, &escaped_names, &mut buf);
+            append_perfetto_event_and_metrics(event, last_tick, &escaped_names, &mut buf);
+
             if buf.len() >= WRITE_FLUSH_THRESHOLD {
                 writer.write_all(buf.as_bytes())?;
                 buf.clear();
@@ -231,13 +235,22 @@ impl SimulationTrace {
     #[must_use]
     pub fn to_perfetto_json(&self) -> String {
         let escaped_names = self.escaped_agent_names();
+        let last_tick = self.last_tick();
         let mut out = String::with_capacity(self.events.len().saturating_mul(160) + 128);
         append_perfetto_header(&escaped_names, &mut out);
         for event in &self.events {
-            append_perfetto_event_and_metrics(event, &escaped_names, &mut out);
+            append_perfetto_event_and_metrics(event, last_tick, &escaped_names, &mut out);
         }
         out.push_str("\n]}\n");
         out
+    }
+
+    /// Returns the latest tick of any event. Deliveries carry the tick after
+    /// the one they are recorded in, so this need not be the last event's.
+    fn last_tick(&self) -> DiscreteTime {
+        self.events
+            .iter()
+            .fold(0, |last, event| last.max(event.time))
     }
 
     /// Pre-escapes every agent name as a JSON string literal once per export.
@@ -348,11 +361,13 @@ fn append_perfetto_header(escaped_names: &[String], out: &mut String) {
 /// Appends one comma-prefixed Perfetto event and optional `queue_depth` counter.
 fn append_perfetto_event_and_metrics(
     event: &TraceEvent,
+    last_tick: DiscreteTime,
     escaped_names: &[String],
     out: &mut String,
 ) {
     out.push_str(",\n");
-    format_perfetto_event(event, escaped_names, out);
+    format_perfetto_event(event, last_tick, escaped_names, out);
+
     if let Some(depth) = queue_depth_of(&event.kind) {
         // Counters belong to the process, not the thread: without an `id`,
         // `chrome://tracing` merges every agent's into one.
@@ -389,8 +404,14 @@ fn finish_perfetto_source(out: &mut String, source: Option<AgentId>, escaped_nam
     out.push_str("}}");
 }
 
-/// Formats one event as a Chrome Trace JSON object into `out`.
-fn format_perfetto_event(event: &TraceEvent, escaped_names: &[String], out: &mut String) {
+/// Formats one event as a Chrome Trace JSON object into `out`, given the
+/// latest tick in the trace.
+fn format_perfetto_event(
+    event: &TraceEvent,
+    last_tick: DiscreteTime,
+    escaped_names: &[String],
+    out: &mut String,
+) {
     const SEND_HEAD: &str =
         "{\"name\":\"send\",\"cat\":\"message\",\"ph\":\"i\",\"s\":\"t\",\"ts\":";
     const CANCEL_HEAD: &str =
@@ -399,6 +420,7 @@ fn format_perfetto_event(event: &TraceEvent, escaped_names: &[String], out: &mut
         "{\"name\":\"deliver\",\"cat\":\"message\",\"ph\":\"i\",\"s\":\"t\",\"ts\":";
     const CONSUME_HEAD: &str =
         "{\"name\":\"consume\",\"cat\":\"message\",\"ph\":\"i\",\"s\":\"t\",\"ts\":";
+    const SLEEP_OPEN_HEAD: &str = "{\"name\":\"sleep\",\"cat\":\"lifecycle\",\"ph\":\"B\",\"ts\":";
     const WAKE_HEAD: &str =
         "{\"name\":\"wake\",\"cat\":\"lifecycle\",\"ph\":\"i\",\"s\":\"t\",\"ts\":";
     const HALT_HEAD: &str =
@@ -455,12 +477,17 @@ fn format_perfetto_event(event: &TraceEvent, escaped_names: &[String], out: &mut
             finish_perfetto_source(out, *source, escaped_names);
         }
         TraceEventKind::AgentSlept { until } => {
-            out.push_str("{\"name\":\"sleep\",\"cat\":\"lifecycle\",\"ph\":\"X\",\"ts\":");
-            push_u64(out, ts);
-            out.push_str(",\"dur\":");
-            push_u64(out, until.saturating_sub(ts));
-            out.push_str(",\"pid\":1,\"tid\":");
-            push_usize(out, tid);
+            if *until <= last_tick {
+                out.push_str("{\"name\":\"sleep\",\"cat\":\"lifecycle\",\"ph\":\"X\",\"ts\":");
+                push_u64(out, ts);
+                out.push_str(",\"dur\":");
+                push_u64(out, until.saturating_sub(ts));
+                out.push_str(",\"pid\":1,\"tid\":");
+                push_usize(out, tid);
+            } else {
+                push_perfetto_prefix(out, SLEEP_OPEN_HEAD, ts, tid);
+            }
+
             out.push_str(",\"args\":{\"until\":");
             push_u64(out, *until);
             out.push_str("}}");
@@ -917,6 +944,38 @@ mod tests {
                 (Some("3"), Some(r#""south-desk""#)),
             ],
             counters
+        );
+    }
+
+    #[test]
+    fn perfetto_leaves_sleeps_that_outlast_the_trace_unfinished() {
+        use crate::Halt;
+        use crate::agent::{periodic_consumer, periodic_producer};
+
+        // The consumer takes one message at tick 1 and sleeps to `u64::MAX`.
+        let mut sim = Simulation::<()>::builder(Halt::AtTime(12))
+            .trace(true)
+            .agents([
+                periodic_producer("producer", 5, "consumer"),
+                periodic_consumer("consumer", DiscreteTime::MAX - 1),
+            ])
+            .build()
+            .expect("unique names");
+        sim.run();
+        let export = sim.take_trace().expect("tracing is on").to_perfetto_json();
+
+        let sleeps: Vec<_> = export
+            .lines()
+            .filter_map(|line| between(line, r#""name":"sleep","cat":"lifecycle","#, "}}"))
+            .collect();
+        assert_eq!(
+            vec![
+                r#""ph":"X","ts":0,"dur":5,"pid":1,"tid":0,"args":{"until":5"#,
+                r#""ph":"B","ts":1,"pid":1,"tid":1,"args":{"until":18446744073709551615"#,
+                r#""ph":"X","ts":5,"dur":5,"pid":1,"tid":0,"args":{"until":10"#,
+                r#""ph":"B","ts":10,"pid":1,"tid":0,"args":{"until":15"#,
+            ],
+            sleeps
         );
     }
 
