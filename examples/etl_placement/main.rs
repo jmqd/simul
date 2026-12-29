@@ -739,7 +739,7 @@ fn print_faults(results: &[(String, Placement, Records)], scenarios: &[(String, 
         secs(fault)
     );
     println!(
-        "Recovery runs from the fault until replication lag (age of the newest durable commit) is back within its pre-fault range for good.\n"
+        "Recovery runs from the fault until replication lag (age of the newest durable commit) is back within its pre-fault range for {RECOVERY_WINDOW} s.\n"
     );
     println!(
         "| fault | placement | recovery | peak replication lag | p99 latency | max slot lag MB | replayed rows |"
