@@ -468,6 +468,25 @@ fn geometric_agents_with_a_one_tick_mean_act_every_tick() {
 }
 
 #[test]
+fn geometric_gaps_past_the_end_of_time_sleep_forever() {
+    let mut simulation = Simulation::<()>::builder(Halt::Never)
+        .agents(vec![
+            simul::agent::geometric_producer("producer", f64::MAX, "consumer"),
+            simul::agent::geometric_consumer("consumer", f64::MAX),
+        ])
+        .starting_time(1)
+        .build_or_panic();
+    simulation.run();
+    let counts = |name| {
+        simulation
+            .find_by_name(name)
+            .map(|agent| (agent.produced_count(), agent.consumed_count()))
+    };
+    assert_eq!(Some((1, 0)), counts("producer"));
+    assert_eq!(Some((0, 1)), counts("consumer"));
+}
+
+#[test]
 #[should_panic(expected = "mean period must be finite and at least one tick")]
 fn geometric_agents_reject_means_below_one_tick() {
     let _ = simul::agent::geometric_producer::<()>("producer", 0.5, "consumer");

@@ -1489,6 +1489,14 @@ impl GeometricTicks {
         let extra = (unit.ln() / self.log_continue).floor() as DiscreteTime;
         extra.saturating_add(1)
     }
+
+    /// Puts the agent to sleep for a sampled gap, forever if the gap passes
+    /// the end of time.
+    fn sleep<M>(self, ctx: &mut AgentContext<'_, M>) {
+        let ticks = self.sample(&mut ctx.rng());
+        ctx.sleep_until = ctx.time().saturating_add(ticks);
+        ctx.sleep_requested = true;
+    }
 }
 
 /// A `Reactive` consumer whose service time per message is a geometric number
@@ -1510,8 +1518,7 @@ pub fn geometric_consumer<M>(
 
     impl<M> Agent<M> for GeometricConsumer {
         fn on_message(&mut self, ctx: &mut AgentContext<'_, M>, _msg: &Message<M>) {
-            let ticks = self.service.sample(&mut ctx.rng());
-            ctx.sleep_for(ticks);
+            self.service.sleep(ctx);
         }
     }
 
@@ -1525,9 +1532,10 @@ pub fn geometric_consumer<M>(
 
 /// A `Proactive` producer that sends `M::default()` to `target`.
 ///
-/// After each send it waits a geometric number of ticks with mean
-/// `mean_interarrival_ticks`, drawn from [`AgentContext::rng`], so each tick
-/// carries an arrival with probability `1 / mean_interarrival_ticks`.
+/// It sends on its first awake tick. After each send it waits a geometric
+/// number of ticks with mean `mean_interarrival_ticks`, drawn from
+/// [`AgentContext::rng`], so each later tick carries an arrival with
+/// probability `1 / mean_interarrival_ticks`.
 ///
 /// # Panics
 ///
@@ -1549,8 +1557,7 @@ pub fn geometric_producer<M: Default>(
 
     impl<M: Default> Agent<M> for GeometricProducer {
         fn on_tick(&mut self, ctx: &mut AgentContext<'_, M>) {
-            let ticks = self.interarrival.sample(&mut ctx.rng());
-            ctx.sleep_for(ticks);
+            self.interarrival.sleep(ctx);
             ctx.send_cached(&mut self.target, M::default());
         }
     }
