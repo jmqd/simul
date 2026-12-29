@@ -157,6 +157,11 @@ const SMALL_SIMULATION_HISTORY: usize = 16;
 /// With fewer, looking at every agent is as cheap even when most are idle.
 const SPARSE_SCHEDULE_MIN_AGENTS: usize = 16;
 
+/// Runs of at most this many ticks visit every agent, which costs less than
+/// building a schedule. Controllers that step a simulation tick by tick make
+/// one such run after another.
+const SPARSE_SCHEDULE_MIN_TICKS: DiscreteTime = 2;
+
 /// Returns how many agents must be ready before visits turn dense. From 20 to
 /// 20,000 agents, visiting all of them is cheaper once about a third run; the
 /// margin keeps small simulations from switching on chance alone.
@@ -660,8 +665,9 @@ impl SparseSchedule {
 
 /// How a run chooses which agents to visit each tick.
 enum Scheduler {
-    /// Visits every agent every tick: the simulation is small, or a `Halt::When`
-    /// predicate may observe `asleep_cycle_count` before every tick.
+    /// Visits every agent every tick: the simulation is small, the run short,
+    /// or a `Halt::When` predicate may observe `asleep_cycle_count` before
+    /// every tick.
     DenseOnly,
     /// Visits every agent until activity falls below the low watermark.
     Dense,
@@ -671,17 +677,20 @@ enum Scheduler {
 }
 
 impl Scheduler {
-    /// Starts sparse when the simulation may use a schedule at all.
+    /// Starts sparse when a run that stops at `stop_at` may use a schedule at
+    /// all.
     fn new<M>(
         agents: &[SimulationAgent<M>],
         now: DiscreteTime,
+        stop_at: DiscreteTime,
         asleep_cycles_metric: bool,
         has_predicate_halt: bool,
     ) -> Self {
-        // Small scans are cheaper than maintaining the schedule, and a
+        // Few or small scans are cheaper than maintaining the schedule, and a
         // `Halt::When` predicate can inspect `asleep_cycle_count` before any
         // tick, so either keeps dense scans.
         if agents.len() > SPARSE_SCHEDULE_MIN_AGENTS
+            && stop_at.saturating_sub(now) > SPARSE_SCHEDULE_MIN_TICKS
             && !(asleep_cycles_metric && has_predicate_halt)
         {
             Self::Sparse(Box::new(SparseSchedule::new(
@@ -1686,6 +1695,7 @@ impl<M> Simulation<M> {
         let mut scheduler = Scheduler::new(
             &self.agents,
             self.time,
+            stop_at,
             self.enable_agent_asleep_cycles_metric,
             has_predicate,
         );
