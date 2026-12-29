@@ -15,6 +15,10 @@ pub(crate) const DEFAULT_BURST_START_MS: DiscreteTime = 4_000;
 /// Default traffic burst end tick (ms).
 pub(crate) const DEFAULT_BURST_END_MS: DiscreteTime = 6_000;
 
+/// Highest burst arrival rate (req/s). Arrivals per tick come from a product
+/// of uniforms compared with `exp(-lambda)`, which must stay a normal float.
+const MAX_BURST_RPS: f64 = 500_000.0;
+
 /// Connection ownership lifetime relative to external RPC calls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PoolingMode {
@@ -376,6 +380,10 @@ fn validate_config(cfg: &CliConfig) -> Result<(), CliError> {
     reject(
         !w.burst_mult.is_finite() || w.burst_mult < 1.0,
         "--burst-mult must be finite and >= 1.0",
+    )?;
+    reject(
+        w.rps * w.burst_mult > MAX_BURST_RPS,
+        "--rps times --burst-mult must be at most 500000",
     )?;
     let total_frac = w.slow_frac + w.rpc_hold_frac + w.nested_frac;
     reject(

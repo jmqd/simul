@@ -160,7 +160,8 @@ fn draw_poisson_threshold(rng: &mut TrialRng, threshold: f64) -> usize {
     let mut prod = 1.0_f64;
     loop {
         prod *= rng.uniform_f64().max(f64::MIN_POSITIVE);
-        if prod <= threshold || count >= 32 {
+
+        if prod <= threshold {
             return count;
         }
         count += 1;
@@ -1560,7 +1561,7 @@ const fn empty_outcome(penalty_ms: f64) -> PoolOutcome {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
-    use simul::experiment::{CandidateId, FixedReplications, MasterSeed, run_serial};
+    use simul::experiment::{CandidateId, FixedReplications, MasterSeed, SeedDeriver, run_serial};
 
     /// Evaluates `spec` across `reps` CRN replications and returns outcomes.
     fn eval_many(spec: SimSpec, reps: u32) -> Vec<PoolOutcome> {
@@ -1575,6 +1576,25 @@ mod tests {
             .into_iter()
             .map(|r| r.result.expect("trial ok"))
             .collect()
+    }
+
+    #[test]
+    fn arrivals_per_tick_are_poisson_at_high_rates() {
+        let mut rng = SeedDeriver::new(MasterSeed::from_u64(7))
+            .proposal_seed(0)
+            .rng();
+        let lambda = 60.0_f64;
+        let ticks = 20_000;
+        let counts: Vec<f64> = (0..ticks)
+            .map(|_| draw_poisson_threshold(&mut rng, (-lambda).exp()) as f64)
+            .collect();
+        let mean = counts.iter().sum::<f64>() / f64::from(ticks);
+        let variance = counts.iter().map(|n| (n - mean).powi(2)).sum::<f64>() / f64::from(ticks);
+        assert!((mean - lambda).abs() < 0.3, "mean {mean} for rate {lambda}");
+        assert!(
+            (variance - lambda).abs() < 3.0,
+            "variance {variance} for rate {lambda}"
+        );
     }
 
     #[test]
