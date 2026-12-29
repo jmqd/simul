@@ -1178,6 +1178,38 @@ fn callback_panic_fails_the_simulation_without_waking_later_agents() {
     assert_eq!(0, simulation.time());
 }
 
+#[test]
+fn a_panic_keeps_the_asleep_cycles_counted_before_it() {
+    /// Acts every tick and panics at tick 40.
+    #[derive(Clone, Debug)]
+    struct PanicLater;
+    impl Agent for PanicLater {
+        fn on_tick(&mut self, ctx: &mut AgentContext) {
+            assert!(ctx.time() < 40, "callback failed");
+        }
+    }
+
+    // The engine visits few agents every tick and tracks many by a schedule.
+    for sleepers in [1, 100] {
+        let mut simulation =
+            Simulation::builder(Halt::AtTime(1_000))
+                .asleep_cycles_metric(true)
+                .agent(AgentInitializer::proactive("panics", PanicLater))
+                .agents((0..sleepers).map(|index| {
+                    periodic_consumer(format!("sleeper-{index}"), 1).asleep_until(500)
+                }))
+                .build_or_panic();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| simulation.run()));
+        assert!(result.is_err());
+        assert_eq!(40, simulation.time());
+        assert_eq!(
+            Some(40),
+            simulation.asleep_cycle_count("sleeper-0"),
+            "{sleepers} sleepers"
+        );
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct TickCounter {
     ticks: u64,

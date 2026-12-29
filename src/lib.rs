@@ -1529,9 +1529,27 @@ impl<M> Simulation<M> {
             self.mode != SimulationMode::Failed,
             "a simulation that panicked mid-tick cannot run again"
         );
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_ticks(until, yields)
-        })) {
+        let pause_at = until.unwrap_or(DiscreteTime::MAX);
+        let (stop_at, has_predicate) = match &self.halt {
+            Halt::AtTime(time) => ((*time).min(pause_at), false),
+            Halt::Never => (pause_at, false),
+            Halt::When(_) => (pause_at, true),
+        };
+        let mut scheduler = Scheduler::new(
+            &self.agents,
+            self.time,
+            stop_at,
+            self.enable_agent_asleep_cycles_metric,
+            has_predicate,
+        );
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_ticks(&mut scheduler, stop_at, until.is_some(), yields)
+        }));
+        // A failed simulation can still be inspected, so its sleepers are
+        // credited too.
+        scheduler.finish(self.time, &mut self.agents);
+
+        match result {
             Ok(outcome) => outcome,
             Err(payload) => {
                 self.mode = SimulationMode::Failed;
@@ -1614,8 +1632,15 @@ impl<M> Simulation<M> {
     }
 
     /// Executes ticks until the halt condition, an interrupt, or a yield (with
-    /// [`Yields::Pause`]) stops the run, or until the time reaches `until`.
-    fn run_ticks(&mut self, until: Option<DiscreteTime>, yields: Yields) -> RunOutcome {
+    /// [`Yields::Pause`]) stops the run, or until the time reaches `stop_at`:
+    /// the halt time or, if the run `pauses`, an earlier pause time.
+    fn run_ticks(
+        &mut self,
+        scheduler: &mut Scheduler,
+        stop_at: DiscreteTime,
+        pauses: bool,
+        yields: Yields,
+    ) -> RunOutcome {
         self.mode = SimulationMode::Running;
         self.halt_reason = None;
         self.yield_point = None;
@@ -1627,22 +1652,11 @@ impl<M> Simulation<M> {
                 agent.record_queue_depth(time);
             }
         }
-        let pause_at = until.unwrap_or(DiscreteTime::MAX);
-        let (stop_at, has_predicate) = match &self.halt {
-            Halt::AtTime(time) => ((*time).min(pause_at), false),
-            Halt::Never => (pause_at, false),
-            Halt::When(_) => (pause_at, true),
-        };
-        let mut scheduler = Scheduler::new(
-            &self.agents,
-            self.time,
-            stop_at,
-            self.enable_agent_asleep_cycles_metric,
-            has_predicate,
-        );
 
-        // The halt check comes first, so a run that both halts and reaches
-        // `until` at one tick completes.
+        let has_predicate = matches!(self.halt, Halt::When(_));
+
+        // The halt check comes first, so a run that both halts and reaches its
+        // pause time at one tick completes.
         // For non-predicate halts, one compare checks halt, pause, and u64::MAX
         // overflow together; `self.time < stop_at` guarantees `self.time + 1`
         // cannot overflow.
@@ -1654,7 +1668,8 @@ impl<M> Simulation<M> {
                 if !has_predicate && self.halt_reached() {
                     break RunOutcome::Halted;
                 }
-                if until.is_some() {
+
+                if pauses {
                     break RunOutcome::PausedAtTime;
                 }
                 panic!("simulation time exceeds u64::MAX");
@@ -1691,12 +1706,11 @@ impl<M> Simulation<M> {
             // arrives. A predicate observes every tick, so none may be skipped.
             if callbacks == 0
                 && !has_predicate
-                && self.after_quiet_tick(&mut scheduler, stop_at).is_break()
+                && self.after_quiet_tick(scheduler, stop_at).is_break()
             {
                 break RunOutcome::Halted;
             }
         };
-        scheduler.finish(self.time, &mut self.agents);
 
         (self.mode, self.halt_reason, self.yield_point) = match &outcome {
             RunOutcome::Halted => (SimulationMode::Completed, None, None),
