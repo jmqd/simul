@@ -130,12 +130,12 @@ struct ClientPool {
     next_req_id: u64,
     /// Active requests directly indexed by `req_id` (`None` once completed or abandoned).
     in_flight: Vec<Option<PendingRequest>>,
-    /// End-to-end latencies (ticks) of requests completed after `RECOVERY_WINDOW_START`.
+    /// End-to-end latencies (ticks) of requests that started from
+    /// `RECOVERY_WINDOW_START` on and succeeded.
     recovery_latencies: Vec<DiscreteTime>,
-    /// Requests started after `RECOVERY_WINDOW_START`.
-    recovery_started: u64,
-    /// Requests succeeded after `RECOVERY_WINDOW_START`.
-    recovery_succeeded: u64,
+    /// Requests that started from `RECOVERY_WINDOW_START` on and ran out of
+    /// retries.
+    recovery_abandoned: u64,
     /// Total retry attempts issued across the whole run.
     total_retries: u64,
 }
@@ -149,8 +149,7 @@ impl ClientPool {
             next_req_id: 0,
             in_flight: Vec::with_capacity(750),
             recovery_latencies: Vec::with_capacity(420),
-            recovery_started: 0,
-            recovery_succeeded: 0,
+            recovery_abandoned: 0,
             total_retries: 0,
         }
     }
@@ -185,12 +184,14 @@ impl ClientPool {
         next_attempt: u8,
     ) {
         if next_attempt > self.policy.max_retries {
-            if let Some(slot) = self.slot(req_id) {
-                *slot = None;
+            let abandoned = self.slot(req_id).and_then(Option::take);
+
+            if abandoned.is_some_and(|request| request.started_at >= RECOVERY_WINDOW_START) {
+                self.recovery_abandoned += 1;
             }
             return;
         }
-        self.total_retries += 1;
+
         let delay = match self.policy.backoff {
             BackoffKind::Fixed => 1,
             BackoffKind::ExponentialJitter => {
@@ -245,8 +246,8 @@ impl Agent<StormMessage> for ClientPool {
                     if let Some(timer) = pending.timeout_timer {
                         ctx.cancel_timer(timer);
                     }
+
                     if pending.started_at >= RECOVERY_WINDOW_START {
-                        self.recovery_succeeded += 1;
                         self.recovery_latencies
                             .push(ctx.time().saturating_sub(pending.started_at));
                     }
@@ -271,7 +272,10 @@ impl Agent<StormMessage> for ClientPool {
                 }
             }
             StormMessage::RetryNow { req_id, attempt } => {
+                // A late response may have completed the request during the
+                // backoff, and then no retry goes out.
                 if self.pending(req_id).is_some() {
+                    self.total_retries += 1;
                     self.send_attempt(ctx, req_id, attempt);
                 }
             }
@@ -289,9 +293,6 @@ impl Agent<StormMessage> for ClientPool {
         for _ in 0..arrivals {
             let req_id = self.next_req_id;
             self.next_req_id += 1;
-            if ctx.time() >= RECOVERY_WINDOW_START {
-                self.recovery_started += 1;
-            }
             self.in_flight.push(Some(PendingRequest {
                 started_at: ctx.time(),
                 attempt: 0,
@@ -338,8 +339,9 @@ impl ServiceServer {
     /// Starts executing `req_id` on a free slot.
     fn start_work(&mut self, ctx: &mut AgentContext<'_, StormMessage>, req_id: u64) {
         self.busy += 1;
-        // Nominal service takes 2 ticks (capacity = concurrency / 2 = 2 req/tick).
-        // Under congestion or transient fault, contention inflates service time.
+        // Nominal service takes 2 or 3 ticks, so five slots serve 2 req/tick.
+        // Under congestion or transient fault, contention inflates service
+        // time.
         let base_service: DiscreteTime = if self.degraded { 7 } else { 2 };
         let queue_penalty: DiscreteTime = if self.waiting.len() > 24 { 2 } else { 0 };
         let jitter = ctx.rng().next_u64() % 2;
@@ -411,7 +413,8 @@ impl Agent<StormMessage> for FaultInjector {
 /// Metrics collected from one replication of the retry-storm simulation.
 #[derive(Clone, Copy, Debug)]
 struct StormOutcome {
-    /// Post-fault success rate in `[0, 1]`.
+    /// Fraction of post-fault requests that succeeded, in `[0, 1]`. Requests
+    /// still in flight at the horizon have no outcome yet and do not count.
     recovery_success_rate: f64,
     /// Post-fault P99 latency (or `HORIZON` penalty when no requests finish).
     recovery_p99_latency: f64,
@@ -474,10 +477,13 @@ fn evaluate_policy(policy: &Policy, ctx: &TrialContext) -> Result<StormOutcome, 
             total_retries: 0,
         });
     };
-    let success_rate = if client.recovery_started == 0 {
-        0.0
+
+    let succeeded = client.recovery_latencies.len() as f64;
+    let finished = succeeded + client.recovery_abandoned as f64;
+    let success_rate = if finished > 0.0 {
+        succeeded / finished
     } else {
-        client.recovery_succeeded as f64 / client.recovery_started as f64
+        0.0
     };
     let p99 = p99_in_place(&mut client.recovery_latencies, HORIZON as f64);
     Ok(StormOutcome {
@@ -702,7 +708,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use simul::trace::TraceEventKind;
+
     use super::*;
+
+    /// Jittered retries and a queue short enough to recover before the
+    /// measurement window opens.
+    const RECOVERS: Policy = Policy {
+        backoff: BackoffKind::ExponentialJitter,
+        max_retries: 3,
+        timeout: 16,
+        queue_cap: 9,
+    };
+
+    #[test]
+    fn requests_in_flight_at_the_horizon_are_not_failures() {
+        let trials = FixedReplications::new(4, 0).trials(CandidateId::new(0), RECOVERS);
+        let records =
+            simul::experiment::run_serial(MasterSeed::from_u64(77), trials, evaluate_policy)
+                .expect("run");
+
+        for record in records {
+            let outcome = record.result.expect("simulates");
+            assert!(
+                outcome.recovery_success_rate >= 1.0,
+                "no request ran out of retries: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn total_retries_counts_attempts_sent_after_the_first() {
+        let trials = FixedReplications::new(1, 0).trials(CandidateId::new(0), RESILIENT);
+        let records =
+            simul::experiment::run_serial(MasterSeed::from_u64(77), trials, |policy, ctx| {
+                let mut simulation = build_simulation(*policy, ctx)?;
+                simulation.enable_trace_with_payloads();
+                simulation.run();
+                Ok::<_, SimulationError>(simulation)
+            })
+            .expect("run");
+        let simulation = records[0].result.as_ref().expect("simulates");
+        let attempts = simulation
+            .trace()
+            .expect("tracing is on")
+            .events()
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    TraceEventKind::MessageSent { payload: Some(payload), .. }
+                        if payload.starts_with("Request")
+                )
+            })
+            .count();
+        let client = simulation
+            .find_by_name("client")
+            .and_then(|agent| agent.downcast_ref::<ClientPool>())
+            .expect("client");
+
+        assert_eq!(
+            client.next_req_id + client.total_retries,
+            u64::try_from(attempts).expect("small count")
+        );
+    }
 
     #[test]
     fn resilient_policy_outperforms_naive_after_transient_fault() {
