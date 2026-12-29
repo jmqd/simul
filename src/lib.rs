@@ -1787,19 +1787,24 @@ impl<M> Simulation<M> {
         scheduler: &mut Scheduler,
         quiet_ticks: QuietTicks,
     ) -> ControlFlow<()> {
-        match quiet_ticks.after(self.next_event(scheduler)) {
-            AfterQuietTick::Halt => return ControlFlow::Break(()),
-            AfterQuietTick::JumpTo(target) => {
-                self.time = self.time.max(target);
-
-                if self.tick_state.in_flight.next_arrival() <= self.time {
-                    self.deliver_due(self.time, scheduler.sparse_mut());
-                }
+        loop {
+            match quiet_ticks.after(self.next_event(scheduler)) {
+                AfterQuietTick::Halt => return ControlFlow::Break(()),
+                AfterQuietTick::JumpTo(target) => self.time = self.time.max(target),
+                AfterQuietTick::Step => return ControlFlow::Continue(()),
             }
-            AfterQuietTick::Step => {}
-        }
 
-        ControlFlow::Continue(())
+            // An empty store reports `DiscreteTime::MAX`, which may be the
+            // time.
+            let in_flight = &self.tick_state.in_flight;
+
+            if in_flight.is_empty() || in_flight.next_arrival() > self.time {
+                return ControlFlow::Continue(());
+            }
+
+            // The arrival may wake no one and have been the last event.
+            self.deliver_due(self.time, scheduler.sparse_mut());
+        }
     }
 
     /// Borrows the agents mutably beside the inputs every visit shares.

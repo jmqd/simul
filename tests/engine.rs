@@ -1073,6 +1073,35 @@ fn never_halting_runs_end_once_no_agent_can_ever_act() {
 }
 
 #[test]
+fn a_last_arrival_that_wakes_no_one_ends_a_never_halting_run_wherever_it_pauses() {
+    // The timer set at tick 0 arrives at tick 10, when its owner is dead.
+    let build = || {
+        let mut simulation = Simulation::builder(Halt::Never)
+            .agent(
+                AgentInitializer::reactive("worker", TimeoutAgent::default())
+                    .initial_queue([Message::new(0, "start")]),
+            )
+            .build_or_panic();
+        simulation.run_until(1);
+        simulation
+            .find_by_name_mut("worker")
+            .unwrap_or_else(|| panic!("worker"))
+            .state
+            .mode = AgentMode::Dead;
+
+        simulation
+    };
+
+    for pause in 1..10 {
+        let mut simulation = build();
+        simulation.run_until(pause);
+        simulation.run();
+        assert_eq!(SimulationMode::Completed, simulation.mode());
+        assert_eq!(10, simulation.time(), "pause {pause}");
+    }
+}
+
+#[test]
 fn pausing_a_never_halting_run_does_not_change_where_it_ends() {
     for asleep_metric in [false, true] {
         for consumers in [1, 70] {
