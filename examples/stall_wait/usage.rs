@@ -98,7 +98,7 @@ pub(crate) struct Setting {
     pub(crate) fixture: Fixture,
 }
 
-/// A combination of settings that no source measured.
+/// A setting for which one of the factors has no source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct NoData(&'static str);
 
@@ -164,7 +164,10 @@ pub(crate) struct Profile {
     pub(crate) site_sd: f64,
 }
 
-/// Looks up the stall times for `setting`, or explains what is missing.
+/// Looks up the stall times for `setting`, or explains which factor is missing.
+///
+/// Multiplies the venue's mean by separately measured factors, which assumes
+/// that they act independently.
 pub(crate) fn profile(setting: Setting) -> Result<Profile, NoData> {
     let shape = shape(setting.sex, setting.venue);
     let mean = japan_mean_secs(setting.sex, setting.venue)
@@ -374,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_nobody_measured_are_refused() {
+    fn settings_with_an_unmeasured_factor_are_refused() {
         let measured = Setting {
             sex: Sex::Men,
             venue: Venue::Station,

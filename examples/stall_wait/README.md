@@ -62,7 +62,11 @@ What the line tells you       before (80% range)    after (80% range)
 | Weekday / weekend, malls | 1.02 / 0.98 | 1.05 / 0.93 | [4] |
 | Squat toilet | 0.80 | 0.87 | [2] |
 
-The program refuses combinations that no source measured.
+The program multiplies the venue's mean by these factors, as if each acted
+independently. No study timed most combinations, such as squat toilets at a UK
+station in winter, so treat those answers as extrapolations. It refuses only
+settings for which a factor has no source: men's stalls in Taiwan, and weekdays
+or weekends outside malls.
 
 ## Does a long line mean slow stalls?
 
