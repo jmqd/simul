@@ -269,17 +269,43 @@ fn run_batch<'a>(
 }
 
 /// Weighted posterior draws for one [`Scene`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Estimate {
     /// Washrooms that matched the scene.
     matches: Vec<Match>,
     /// Sum of the weights.
     total: f64,
-    /// Washrooms simulated.
-    pub(crate) simulated: u64,
+    /// Batches simulated.
+    batches: u64,
 }
 
 impl Estimate {
+    /// Simulates one more batch and keeps the washrooms that match `scene`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a simulation cannot be built or run.
+    pub(crate) fn add_batch(&mut self, scene: &Scene, seed: u64) -> Result<(), Box<dyn Error>> {
+        let trials = FixedReplications::new(BATCH, self.batches)
+            .trials(CandidateId::new(self.batches), scene);
+
+        for record in run_batch(MasterSeed::from_u64(seed), trials)? {
+            if let Some(matched) = record.result? {
+                self.total += matched.weight;
+                self.matches.push(matched);
+            }
+        }
+
+        self.batches += 1;
+
+        Ok(())
+    }
+
+    /// Number of washrooms simulated.
+    pub(crate) fn simulated(&self) -> u64 {
+        self.batches * u64::from(BATCH)
+    }
+
     /// Posterior quantile `p` of `value`.
     pub(crate) fn quantile(&self, p: f64, value: impl Fn(&Match) -> f64) -> f64 {
         let mut points: Vec<(f64, f64)> =
@@ -329,27 +355,10 @@ impl Estimate {
 /// Fails if a simulation cannot be built or run, or if the line is so unlikely
 /// that fewer than a fifth of `target` match before the trials run out.
 pub(crate) fn estimate(scene: &Scene, seed: u64, target: f64) -> Result<Estimate, Box<dyn Error>> {
-    let mut estimate = Estimate {
-        matches: Vec::new(),
-        total: 0.0,
-        simulated: 0,
-    };
+    let mut estimate = Estimate::default();
 
-    for batch in 0..MAX_BATCHES {
-        let trials = FixedReplications::new(BATCH, batch).trials(CandidateId::new(batch), scene);
-
-        for record in run_batch(MasterSeed::from_u64(seed), trials)? {
-            if let Some(matched) = record.result? {
-                estimate.total += matched.weight;
-                estimate.matches.push(matched);
-            }
-        }
-
-        estimate.simulated += u64::from(BATCH);
-
-        if estimate.effective_matches() >= target {
-            break;
-        }
+    while estimate.batches < MAX_BATCHES && estimate.effective_matches() < target {
+        estimate.add_batch(scene, seed)?;
     }
 
     if estimate.effective_matches() < target / 5.0 {
@@ -360,7 +369,7 @@ pub(crate) fn estimate(scene: &Scene, seed: u64, target: f64) -> Result<Estimate
             scene.stalls,
             scene.busy_secs as f64 / 60.0,
             estimate.matches.len(),
-            estimate.simulated,
+            estimate.simulated(),
         )
         .into());
     }

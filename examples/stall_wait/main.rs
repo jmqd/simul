@@ -166,7 +166,7 @@ fn report(scene: &Scene, seed: u64) -> Result<(), Box<dyn Error>> {
     println!(
         "\n{:.0} effective matches among {} simulated washrooms",
         estimate.effective_matches(),
-        estimate.simulated
+        estimate.simulated()
     );
 
     Ok(())

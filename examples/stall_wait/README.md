@@ -30,6 +30,13 @@ draws charts of men and women in Japan and the USA with gnuplot:
 examples/stall_wait/plot.sh /tmp/stall-plots
 ```
 
+`web.rs` runs the same model in a browser. `build-web.sh` compiles it to
+WebAssembly, which needs `rustup target add wasm32-unknown-unknown`:
+
+```sh
+examples/stall_wait/build-web.sh /tmp/stall-web
+```
+
 ## What the data says
 
 - **Stall times are a mix of short and long stays.** Two lognormals fit better

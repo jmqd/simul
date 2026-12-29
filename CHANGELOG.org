@@ -10,7 +10,8 @@ and the people ahead of you, using published stall-time measurements by sex,
 venue, region, season, and fixture. The length of the line also updates the
 estimate of how slow the washroom is. Run
 =cargo run --release --example stall_wait -- --help= for options, or
-=examples/stall_wait/plot.sh OUT_DIR= for charts.
+=examples/stall_wait/plot.sh OUT_DIR= for charts. =build-web.sh= compiles the
+same model to WebAssembly for use in a web page.
 
 ** DONE Wake sleeping agents from a timing wheel
 Simulations with many sleeping agents no longer sift a heap for every sleep
