@@ -2105,7 +2105,9 @@ impl<M> Simulation<M> {
                         } else if let Some(reason) = self.handle_unknown_destination(handle, time) {
                             interrupt.get_or_insert(reason);
                         }
-                    } else if let Some(reason) = self.hold_delayed(handle, timer, next_time) {
+                    } else if let Some(reason) =
+                        self.hold_delayed(handle, timer, next_time, trace_active)
+                    {
                         interrupt.get_or_insert(reason);
                     }
                 }
@@ -2242,16 +2244,15 @@ impl<M> Simulation<M> {
     }
 
     /// Counts a delayed message as sent by the agent at `handle` and puts it in
-    /// flight until it arrives. Kept out of line so that it does not crowd the
-    /// tick loop, which most simulations run without delayed sends.
-    #[inline(never)]
+    /// flight until it arrives.
+    #[inline]
     fn hold_delayed(
         &mut self,
         handle: usize,
         timer: TimerId,
         next_time: DiscreteTime,
+        trace_active: bool,
     ) -> Option<String> {
-        let trace_active = self.trace_active();
         let in_flight = &mut self.tick_state.in_flight;
         let message = in_flight.reserved(timer);
         self.agents[handle].record_produced(message);
