@@ -112,12 +112,16 @@ impl DbHardware {
 
     /// Returns the analytical USL throughput-maximizing active query count `n*`.
     ///
-    /// Minimizing `f(n) / n` for `n >= db_cores` yields `n* = c * sqrt((1 - sigma) / kappa)`
-    /// whenever `sigma < 1` and `kappa > 0`.
+    /// Minimizing `f(n) / n` for `n >= db_cores` yields `n* = c * sqrt((1 -
+    /// sigma) / kappa)`, or `c` itself when that falls below `c`. From `kappa =
+    /// 1` up, coherency costs more than an added query gains even among idle
+    /// cores, and the peak is `c / sqrt(kappa)`. Infinite when `kappa = 0` and
+    /// `sigma < 1`: throughput then never stops rising.
     pub(crate) fn theoretical_usl_knee(self) -> f64 {
         let cores = self.db_cores.max(1) as f64;
-        if self.usl_kappa <= 0.0 || self.usl_sigma >= 1.0 {
-            return cores;
+
+        if self.usl_kappa >= 1.0 {
+            return (cores / self.usl_kappa.sqrt()).max(1.0);
         }
         let ratio = ((1.0 - self.usl_sigma) / self.usl_kappa).sqrt();
         (cores * ratio).max(cores)
@@ -479,6 +483,26 @@ mod tests {
                 .chain(args.split_whitespace())
                 .map(str::to_owned),
         )
+    }
+
+    #[test]
+    fn usl_knee_is_the_concurrency_with_peak_throughput() {
+        for (usl_sigma, usl_kappa) in [(0.25, 0.25), (0.0, 0.1), (0.9, 0.5), (0.25, 4.0)] {
+            let hardware = DbHardware {
+                usl_sigma,
+                usl_kappa,
+                ..SimSpec::default().hardware
+            };
+            let throughput = |n: usize| n as f64 / hardware.usl_slowdown(n);
+            let peak = (1..=200)
+                .max_by(|&a, &b| throughput(a).total_cmp(&throughput(b)))
+                .map_or(0.0, |n| n as f64);
+            let knee = hardware.theoretical_usl_knee();
+            assert!(
+                (knee - peak).abs() <= 1.0,
+                "sigma={usl_sigma} kappa={usl_kappa}: knee {knee:.1}, peak at {peak}"
+            );
+        }
     }
 
     #[test]
