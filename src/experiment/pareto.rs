@@ -521,14 +521,18 @@ impl<C> ParetoArchive<C> {
             keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
             distances[keyed[0].2] = f64::INFINITY;
             distances[keyed[n - 1].2] = f64::INFINITY;
-            let span = keyed[n - 1].1 - keyed[0].1;
-            if !span.is_finite() || span <= 0.0 {
+            let scale = finite_gap_scale(keyed[n - 1].1, keyed[0].1);
+            let (low, high) = (keyed[0].1 * scale, keyed[n - 1].1 * scale);
+            let span = high - low;
+
+            if span <= 0.0 {
                 continue;
             }
             for window in keyed.windows(3) {
                 let curr = window[1].2;
                 if distances[curr].is_finite() {
-                    distances[curr] += (window[2].1 - window[0].1) / span;
+                    let (below, above) = (window[0].1 * scale, window[2].1 * scale);
+                    distances[curr] += (above - below) / span;
                 }
             }
         }
@@ -561,8 +565,18 @@ impl<C> ParetoArchive<C> {
         let FrontierIndex::TwoD { staircase, .. } = &self.index else {
             return Ok(0.0);
         };
+
+        let (Some(best0), Some(best1)) = (staircase.first(), staircase.last()) else {
+            return Ok(0.0);
+        };
+
         let d0 = self.directions[0];
         let d1 = self.directions[1];
+        // Halving an axis whose widest margin overflows keeps its margins
+        // finite.
+        let scale0 = finite_gap_scale(directed_value(best0.s0, d0), reference[0]);
+        let scale1 = finite_gap_scale(directed_value(best1.s1, d1), reference[1]);
+        let reference = [reference[0] * scale0, reference[1] * scale1];
         // `staircase` is ordered by strictly decreasing objective-0 quality
         // (non-increasing `dx`) and strictly increasing objective-1 quality
         // (non-decreasing `dy`). Coalescing equal-`dx` runs to their largest
@@ -572,11 +586,14 @@ impl<C> ParetoArchive<C> {
         let mut best_y = 0.0_f64;
         let mut pending: Option<(f64, f64)> = None;
         for pt in staircase {
-            let dx = improvement_margin(directed_value(pt.s0, d0), reference[0], d0);
+            let dx = improvement_margin(directed_value(pt.s0, d0) * scale0, reference[0], d0);
+
             if dx <= 0.0 {
                 break;
             }
-            let dy = improvement_margin(directed_value(pt.s1, d1), reference[1], d1);
+
+            let dy = improvement_margin(directed_value(pt.s1, d1) * scale1, reference[1], d1);
+
             if dy <= 0.0 {
                 continue;
             }
@@ -601,8 +618,16 @@ impl<C> ParetoArchive<C> {
                 area = px.mul_add(py - best_y, area);
             }
         }
-        Ok(area)
+
+        Ok(area / (scale0 * scale1))
     }
+}
+
+/// Returns the factor to scale two finite coordinates by so that their
+/// difference is finite: `1.0`, or `0.5` when the plain difference overflows.
+#[inline]
+fn finite_gap_scale(a: f64, b: f64) -> f64 {
+    if (a - b).is_finite() { 1.0 } else { 0.5 }
 }
 
 /// Computes positive margin by which `value` improves on `reference` under
@@ -770,6 +795,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn crowding_distances_count_objectives_whose_span_overflows() {
+        let mut archive = maximize_2d();
+        assert!(insert(&mut archive, 0, (), vec![-1.0e308, 3.0]));
+        assert!(insert(&mut archive, 1, (), vec![0.0, 2.0]));
+        assert!(insert(&mut archive, 2, (), vec![1.0e308, 1.0]));
+
+        // The middle point's neighbors are the extremes of both objectives, so
+        // each normalized gap is exactly 1.
+        assert_eq!(
+            vec![f64::INFINITY, 2.0, f64::INFINITY],
+            archive.crowding_distances()
+        );
+    }
+
+    #[test]
+    fn hypervolume_is_finite_when_only_a_margin_overflows() {
+        // A 2.5e308 by 1e-10 rectangle: only its width exceeds f64::MAX.
+        let mut archive = maximize_2d();
+        assert!(insert(&mut archive, 0, (), vec![1.0e308, 1.0e-10]));
+        let area = archive.hypervolume_2d([-1.5e308, 0.0]).expect("hv");
+        assert!((area / 2.5e298 - 1.0).abs() < 1e-12, "got {area:e}");
     }
 
     #[test]
