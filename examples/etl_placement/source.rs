@@ -715,7 +715,9 @@ impl PostgresAgent {
                         conn,
                         Unit::CopyData {
                             rows,
-                            bytes: to_u64(bytes.round()),
+                            // A sliver of buffer room may round to nothing, and
+                            // the flow never sends an empty unit queued alone.
+                            bytes: to_u64(bytes.round()).max(1),
                             done,
                         },
                     );
