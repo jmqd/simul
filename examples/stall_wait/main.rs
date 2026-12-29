@@ -52,6 +52,7 @@ fn main() -> ExitCode {
 /// Prints the requested view.
 fn run(request: &Request) -> Result<(), Box<dyn Error>> {
     println!("Stalls: {}", request.title);
+
     match request.view {
         View::OneLine => report(&request.scene, request.seed),
         View::Sweep => sweep(request.scene, request.seed),
@@ -129,6 +130,7 @@ fn report(scene: &Scene, seed: u64) -> Result<(), Box<dyn Error>> {
         estimate.effective_matches(),
         estimate.simulated
     );
+
     Ok(())
 }
 
@@ -137,6 +139,7 @@ fn sweep(scene: Scene, seed: u64) -> Result<(), Box<dyn Error>> {
     println!("{} stalls, all taken\n", scene.stalls);
     println!("ahead  typical wait  80% of cases     rule of thumb  mean stall time here");
     let mean = scene.profile.time.mean_secs();
+
     for ahead in SWEEP {
         let scene = Scene { ahead, ..scene };
         let estimate = estimate(&scene, seed, MATCHES)?;
@@ -149,5 +152,6 @@ fn sweep(scene: Scene, seed: u64) -> Result<(), Box<dyn Error>> {
             estimate.quantile(0.5, |m| m.slowness * mean),
         );
     }
+
     Ok(())
 }

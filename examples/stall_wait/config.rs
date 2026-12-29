@@ -142,6 +142,7 @@ fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, 
 /// Parses the word after `flag`.
 fn choice<T: Choice>(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<T, CliError> {
     let raw = value(flag, args)?;
+
     T::NAMES
         .iter()
         .find(|(name, _)| *name == raw)
@@ -159,6 +160,7 @@ fn number<T: std::str::FromStr + PartialOrd + fmt::Display>(
     range: std::ops::RangeInclusive<T>,
 ) -> Result<T, CliError> {
     let raw = value(flag, args)?;
+
     raw.parse()
         .ok()
         .filter(|number| range.contains(number))
@@ -193,6 +195,7 @@ pub(crate) fn parse(
 
     while let Some(flag) = args.next() {
         let args = &mut args;
+
         match flag.as_str() {
             "-h" | "--help" => return Ok(None),
             "--stalls" => stalls = number(&flag, args, 1..=100)?,
@@ -215,9 +218,11 @@ pub(crate) fn parse(
     }
 
     let mut profile = profile(setting)?;
+
     if let Some(site_spread) = site_spread {
         profile.site_sd = site_spread;
     }
+
     let busy_mins = busy_mins.unwrap_or(match setting.venue {
         // Halfway through a 20-minute intermission.
         Venue::Theatre => 10,
@@ -240,6 +245,7 @@ pub(crate) fn parse(
     .filter(|name| !["year-round", "any", "seat"].contains(name))
     .collect::<Vec<_>>()
     .join(", ");
+
     Ok(Some(Request {
         scene: Scene {
             profile,
