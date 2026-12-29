@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{
-    PyAttributeError, PyMemoryError, PyRuntimeError, PyTypeError, PyValueError,
+    PyAttributeError, PyException, PyMemoryError, PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::ffi;
 use pyo3::gc::{PyTraverseError, PyVisit};
@@ -100,6 +100,12 @@ thread_local! {
     static SNAPSHOT_COPY: RefCell<Option<SnapshotCopy>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    /// `KeyboardInterrupt` or another exception outside `Exception` that ended
+    /// the `repr()` of a traced payload, since `Debug` cannot return one.
+    static REPR_INTERRUPT: RefCell<Option<PyErr>> = const { RefCell::new(None) };
+}
+
 /// Cached handle to Python's `copy.deepcopy` function.
 static PY_DEEPCOPY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
@@ -152,6 +158,15 @@ impl fmt::Debug for PyPayload {
             Self::None => f.write_str("None"),
             Self::Obj(obj) => Python::attach(|py| {
                 let repr = obj.bind(py).repr();
+
+                if let Some(err) = repr
+                    .as_ref()
+                    .err()
+                    .filter(|err| !err.is_instance_of::<PyException>(py))
+                {
+                    REPR_INTERRUPT.set(Some(err.clone_ref(py)));
+                }
+
                 let text = repr.as_ref().ok().and_then(|r| r.to_cow().ok());
                 f.write_str(text.as_deref().unwrap_or("<pyobject>"))
             }),
@@ -1047,6 +1062,10 @@ impl PySimulation {
                 Self::finished_run_outcome(sim)
             });
 
+            if let Some(err) = REPR_INTERRUPT.take() {
+                return Err(err);
+            }
+
             if slice_end.is_none() || !matches!(outcome, Ok(RunOutcome::PausedAtTime)) {
                 break outcome;
             }
@@ -1288,7 +1307,8 @@ impl PySimulation {
     /// Returns the exception a custom agent raised, or `RuntimeError` if time
     /// would exceed `2**64 - 1`, after which `mode` is `"failed"`. An
     /// exception from a signal handler, such as `KeyboardInterrupt`, leaves the
-    /// simulation paused between ticks, and another run continues it.
+    /// simulation paused between ticks, and another run continues it; but if
+    /// the handler ran during an agent's callback, that agent raised it.
     fn run(&mut self, py: Python<'_>) -> PyResult<PyRunOutcome> {
         self.run_in_slices(py, None, false)
     }

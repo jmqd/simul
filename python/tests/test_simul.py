@@ -339,6 +339,23 @@ class TestSimulBindings(unittest.TestCase):
         # The whole replay takes several times as long.
         self.assertLess(time.process_time() - started, 2)
 
+    def test_keyboard_interrupt_during_a_traced_payload_repr_pauses_the_run(self):
+        class InterruptedPayload:
+            def __repr__(self):
+                raise KeyboardInterrupt
+
+        class Sender:
+            def on_tick(self, ctx):
+                if ctx.time == 3:
+                    ctx.send_to(ctx.id, InterruptedPayload())
+
+        sim = simul.Simulation(halt_time=10**5, trace=True)
+        sim.add_agent("sender", Sender(), proactive=True)
+        with self.assertRaises(KeyboardInterrupt):
+            sim.run()
+        self.assertEqual(sim.mode, "paused")
+        self.assertEqual(sim.run().kind, "halted")
+
     def test_attribute_error_inside_a_callback_propagates(self):
         sim = simul.Simulation(halt_time=5)
         sim.add_agent("bad", RaisesAttributeErrorAgent(), proactive=True)
