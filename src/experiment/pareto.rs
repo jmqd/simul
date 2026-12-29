@@ -682,7 +682,10 @@ pub fn select_pareto_frontier<C>(
     candidates: impl IntoIterator<Item = (CandidateId, C, Vec<f64>)>,
 ) -> Result<Vec<ParetoEntry<C>>, ParetoError> {
     let mut archive = ParetoArchive::new(directions.to_vec())?;
+    let candidates = candidates.into_iter();
     let mut seen = FxHashSet::default();
+    seen.reserve(candidates.size_hint().0);
+
     for (id, payload, objectives) in candidates {
         if !seen.insert(id) {
             return Err(ParetoError::DuplicateCandidate(id));
