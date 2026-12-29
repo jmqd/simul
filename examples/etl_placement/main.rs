@@ -981,6 +981,18 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_ends_while_apply_restarts_loses_no_committed_transaction() {
+        assert_sync_loses_nothing(
+            1,
+            400_000,
+            FaultPlan {
+                replication_resets: vec![ticks(2.5)],
+                ..FaultPlan::default()
+            },
+        );
+    }
+
+    #[test]
     fn faults_lose_no_committed_transaction_in_either_placement() {
         let fault = ticks(20.0);
         let scenarios = [

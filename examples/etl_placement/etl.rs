@@ -784,7 +784,6 @@ impl EtlAgent {
 
     fn start_apply(&mut self, now: Tick) {
         self.apply.state = ApplyState::Starting;
-        self.apply.lp = StreamLoop::default();
         self.apply.script = Some(Script::new([
             Step::Connect(ConnKind::Replication),
             Step::Capture(Op::GetSlot, 0, 0),
@@ -799,7 +798,13 @@ impl EtlAgent {
             self.conn_owner.remove(&conn);
             self.net.abort(conn, now, &self.config.faults);
         }
-        self.apply.lp = StreamLoop::default();
+
+        // A table whose copy ends before the retry must catch up to here: the
+        // slot may have confirmed this far, so the stream may resume past it.
+        self.apply.lp = StreamLoop {
+            received_lsn: self.apply.lp.received_lsn,
+            ..StreamLoop::default()
+        };
         self.apply.script = None;
         self.apply.attempts += 1;
         let mut recorder = self.recorder.borrow_mut();
