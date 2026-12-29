@@ -71,11 +71,12 @@ fn reduce_metric(
     Ok(reducer.finish()?)
 }
 
-/// Half-width of a [`ScalarSummary`]'s two-sided 95% Student-t confidence interval.
+/// Half-width of a [`ScalarSummary`]'s two-sided 95% Student-t confidence
+/// interval, NaN for a single replication, which has none.
 fn ci95_half_width(summary: &ScalarSummary) -> f64 {
     summary
         .ci_95()
-        .map_or(0.0, |(lo, hi)| 0.5 * (hi - lo).max(0.0))
+        .map_or(f64::NAN, |(lo, hi)| 0.5 * (hi - lo).max(0.0))
 }
 
 /// Writes `content` to `<export_dir>/<filename>` if `--export-data` was enabled.
@@ -432,8 +433,8 @@ fn print_paired_upgrades(records: &[PoolRecord]) -> Result<(), DynError> {
         let fast_cmp = compare(|o| o.fast_p99_ms)?;
         let cvar_cmp = compare(|o| o.cvar95_ms)?;
         let tput_cmp = compare(|o| o.throughput_rps)?;
-        let (f_lo, f_hi) = fast_cmp.ci_95().unwrap_or((0.0, 0.0));
-        let (c_lo, c_hi) = cvar_cmp.ci_95().unwrap_or((0.0, 0.0));
+        let (f_lo, f_hi) = fast_cmp.ci_95().unwrap_or((f64::NAN, f64::NAN));
+        let (c_lo, c_hi) = cvar_cmp.ci_95().unwrap_or((f64::NAN, f64::NAN));
         println!(
             "  {name}: Fast-P99 {:+7.1}ms [{:+.1}, {:+.1}] | CVaR95 {:+7.1}ms [{:+.1}, {:+.1}] (VRR {:>4.1}x) | Goodput {:+5.1}/s",
             fast_cmp.difference().mean(),
@@ -442,7 +443,7 @@ fn print_paired_upgrades(records: &[PoolRecord]) -> Result<(), DynError> {
             cvar_cmp.difference().mean(),
             c_lo,
             c_hi,
-            cvar_cmp.variance_reduction_ratio().unwrap_or(1.0),
+            cvar_cmp.variance_reduction_ratio().unwrap_or(f64::NAN),
             tput_cmp.difference().mean(),
         );
     }
