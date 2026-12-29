@@ -2,8 +2,8 @@
 //!
 //! A message is written once, into a slot, when an agent sends it, and stays
 //! there until it is delivered or cancelled. Only small links say when it
-//! arrives: a timing wheel for arrivals soon after the current tick and an
-//! ordered map for the rest.
+//! arrives: a timing wheel for arrivals soon after the current tick and a heap
+//! for the rest.
 
 // rustc's `unreachable_pub` (denied crate-wide) demands `pub(crate)` here,
 // which this nursery lint then flags; the two conflict.
@@ -13,20 +13,24 @@ use crate::DiscreteTime;
 use crate::agent::TimerId;
 use crate::message::Message;
 use crate::wheel::OccupiedTicks;
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fmt;
 use std::num::NonZeroU32;
 
 /// Buckets a wheel starts with, enough for delays below 64 ticks.
 const MIN_BUCKETS: usize = 64;
 
-/// Most buckets a wheel grows to; longer delays always use the ordered map.
+/// Most buckets a wheel grows to; longer delays always use the heap.
 const MAX_BUCKETS: usize = 1 << 16;
 
-/// Buckets a wheel may grow to per message waiting in the ordered map. A few
-/// long timeouts are cheaper in the map than a larger wheel is to allocate,
-/// which matters to short simulations run by the thousand.
+/// Buckets a wheel may grow to per message waiting in the heap. A few long
+/// timeouts are cheaper in the heap than a larger wheel is to allocate, which
+/// matters to short simulations run by the thousand.
 const BUCKETS_PER_FAR_MESSAGE: usize = 128;
+
+/// Cancelled messages the heap may keep beyond as many as it has live ones.
+const CANCELLED_FAR_SLACK: usize = 64;
 
 /// Position of a message in [`InFlight::slots`], stored as `index + 1` so that
 /// `Option<SlotId>` takes four bytes.
@@ -105,8 +109,12 @@ pub(crate) struct InFlight<M> {
     buckets: Vec<Bucket>,
     /// Which buckets hold a message.
     occupied: OccupiedTicks,
-    /// Slots of messages that arrived beyond the wheel's reach when sent.
-    far: BTreeMap<(DiscreteTime, u64), SlotId>,
+    /// Arrival, sequence, and slot of messages that arrived beyond the wheel's
+    /// reach when sent. Most long timeouts are cancelled, so a cancelled one
+    /// stays until it surfaces or too many do; the first is always live.
+    far: BinaryHeap<Reverse<(DiscreteTime, u64, SlotId)>>,
+    /// Number of messages in `far` that are not cancelled.
+    far_len: usize,
     /// Earliest arrival in `far`, or `DiscreteTime::MAX` when it is empty.
     next_far: DiscreteTime,
     /// Earliest arrival of all, or `DiscreteTime::MAX` when nothing is in
@@ -125,7 +133,8 @@ impl<M> InFlight<M> {
             next_sequence: 0,
             buckets: Vec::new(),
             occupied: OccupiedTicks::empty(),
-            far: BTreeMap::new(),
+            far: BinaryHeap::new(),
+            far_len: 0,
             next_far: DiscreteTime::MAX,
             next_arrival: DiscreteTime::MAX,
             len: 0,
@@ -208,7 +217,9 @@ impl<M> InFlight<M> {
             self.link(timer);
         } else {
             self.slots[timer.slot.index()].place = Place::Far;
-            self.far.insert((timer.arrival, timer.sequence), timer.slot);
+            self.far
+                .push(Reverse((timer.arrival, timer.sequence, timer.slot)));
+            self.far_len += 1;
             self.next_far = self.next_far.min(timer.arrival);
         }
 
@@ -227,15 +238,17 @@ impl<M> InFlight<M> {
             return false;
         };
 
-        if place == Place::Far {
-            self.far.remove(&(timer.arrival, timer.sequence));
-            self.next_far = self.first_far();
-        } else {
+        if place == Place::Near {
             self.unlink(timer.slot, timer.arrival);
         }
 
         self.vacate(timer.slot);
         self.len -= 1;
+
+        if place == Place::Far {
+            self.far_len -= 1;
+            self.drop_cancelled(timer.arrival);
+        }
 
         if timer.arrival == self.next_arrival {
             self.next_arrival = self.first_arrival_from(timer.arrival);
@@ -253,22 +266,23 @@ impl<M> InFlight<M> {
 
         let arrival = self.next_arrival;
         // A message lands in the wheel only when sent close enough to its
-        // arrival, so messages for the same tick in the map were sent earlier.
-        // An empty map also reports `DiscreteTime::MAX`, a valid arrival.
+        // arrival, so messages for the same tick in the heap were sent earlier.
+        // An empty heap also reports `DiscreteTime::MAX`, a valid arrival.
         let far = if self.next_far == arrival {
-            self.far.pop_first()
+            self.far.pop()
         } else {
             None
         };
-        let id = if let Some((_, id)) = far {
-            self.next_far = self.first_far();
-            id
+        let message = if let Some(Reverse((_, _, id))) = far {
+            let message = self.vacate(id);
+            self.far_len -= 1;
+            self.surface_far();
+            message
         } else {
             let id = self.buckets[self.occupied.bucket(arrival)].first?;
             self.unlink(id, arrival);
-            id
+            self.vacate(id)
         };
-        let message = self.vacate(id);
         self.len -= 1;
         self.next_arrival = self.first_arrival_from(arrival);
 
@@ -360,7 +374,7 @@ impl<M> InFlight<M> {
             return;
         };
 
-        if count > MIN_BUCKETS && self.far.len() * BUCKETS_PER_FAR_MESSAGE < count {
+        if count > MIN_BUCKETS && self.far_len * BUCKETS_PER_FAR_MESSAGE < count {
             return;
         }
 
@@ -378,12 +392,35 @@ impl<M> InFlight<M> {
         }
     }
 
-    /// Returns the earliest arrival in the map, or `DiscreteTime::MAX`.
+    /// Restores the heap after a message in it that arrives at `arrival` was
+    /// cancelled.
     #[inline]
-    fn first_far(&self) -> DiscreteTime {
-        self.far
-            .first_key_value()
-            .map_or(DiscreteTime::MAX, |(&(arrival, _), _)| arrival)
+    fn drop_cancelled(&mut self, arrival: DiscreteTime) {
+        if self.far.len() > 2 * self.far_len + CANCELLED_FAR_SLACK {
+            let slots = &self.slots;
+            self.far
+                .retain(|&Reverse((_, sequence, id))| is_far(slots, id, sequence));
+        }
+
+        if arrival == self.next_far {
+            self.surface_far();
+        }
+    }
+
+    /// Drops cancelled messages from the front of the heap and finds its
+    /// earliest arrival.
+    #[inline(never)]
+    fn surface_far(&mut self) {
+        while let Some(&Reverse((arrival, sequence, id))) = self.far.peek() {
+            if is_far(&self.slots, id, sequence) {
+                self.next_far = arrival;
+                return;
+            }
+
+            self.far.pop();
+        }
+
+        self.next_far = DiscreteTime::MAX;
     }
 
     /// Returns the earliest arrival of all, or `DiscreteTime::MAX`, given that
@@ -398,12 +435,21 @@ impl<M> InFlight<M> {
     /// `from`.
     #[inline]
     fn first_near(&self, from: DiscreteTime) -> Option<DiscreteTime> {
-        if self.len == self.far.len() {
+        if self.len == self.far_len {
             return None;
         }
 
         self.occupied.first_from(from)
     }
+}
+
+/// Returns whether the message sent as `sequence` still waits in slot `id` for
+/// the heap to deliver it. A slot reused since holds a later message.
+#[inline]
+fn is_far<M>(slots: &[Slot<M>], id: SlotId, sequence: u64) -> bool {
+    let slot = &slots[id.index()];
+
+    slot.sequence == sequence && slot.place == Place::Far
 }
 
 impl<M: fmt::Debug> fmt::Debug for InFlight<M> {

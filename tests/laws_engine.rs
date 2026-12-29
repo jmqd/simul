@@ -1116,6 +1116,62 @@ fn delayed_messages_arrive_in_order_unless_cancelled() {
     assert!(cancelled > 3_000, "cases must cancel pending messages");
 }
 
+/// Sets long timeouts on its first message and logs those that fire.
+#[derive(Clone, Debug, Default)]
+struct Timeouts {
+    timers: Vec<(DiscreteTime, usize, TimerId)>,
+    fired: Vec<(DiscreteTime, usize)>,
+}
+
+impl Agent<usize> for Timeouts {
+    fn on_message(&mut self, ctx: &mut AgentContext<'_, usize>, message: &Message<usize>) {
+        if message.source.is_some() {
+            self.fired.push((ctx.time(), message.payload));
+            return;
+        }
+
+        let mut rng = ctx.rng();
+
+        for id in 0..2_000 {
+            let delay = 1_000_000 + rng.next_u64() % 1_000;
+            self.timers
+                .push((delay, id, ctx.send_after(delay, ctx.id(), id)));
+        }
+    }
+}
+
+#[test]
+fn long_timeouts_fire_in_order_after_most_are_cancelled() {
+    let agent = AgentInitializer::reactive("timeouts", Timeouts::default())
+        .drain_all_messages()
+        .initial_queue([Message::new(0, 0)]);
+    let mut simulation = Simulation::builder(Halt::Never)
+        .agent(agent)
+        .build()
+        .unwrap_or_else(|error| panic!("{error}"));
+    simulation.run_until(1);
+    let log = |simulation: &Simulation<usize>| {
+        simulation.agents()[0]
+            .downcast_ref::<Timeouts>()
+            .cloned()
+            .unwrap_or_else(|| panic!("the only agent sets timeouts"))
+    };
+    let mut expected = Vec::new();
+
+    for (arrival, id, timer) in log(&simulation).timers {
+        if id % 16 == 0 {
+            expected.push((arrival, id));
+        } else {
+            assert!(simulation.cancel_timer(timer));
+            assert!(!simulation.is_timer_pending(timer));
+        }
+    }
+
+    simulation.run();
+    expected.sort_unstable();
+    assert_eq!(expected, log(&simulation).fired);
+}
+
 #[test]
 fn time_advances_per_tick_and_halts_at_first_true_check_or_interrupt() {
     for seed in 0..CASES {
