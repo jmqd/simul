@@ -317,6 +317,34 @@ class TestSimulBindings(unittest.TestCase):
         gc.collect()
         self.assertIsNone(alive())
 
+    def test_agent_that_keeps_a_message_about_itself_is_garbage_collected(self):
+        class Keeper:
+            def on_message(self, ctx, msg):
+                self.last = msg
+
+        agent = Keeper()
+        sim = simul.Simulation(halt_time=5)
+        sim.add_agent("keeper", agent)
+        sim.push_message("keeper", agent)
+        sim.run()
+        self.assertIs(agent.last.payload, agent)
+        alive = weakref.ref(agent)
+        del agent, sim
+        gc.collect()
+        self.assertIsNone(alive())
+
+    def test_pareto_payload_that_refers_to_its_archive_is_garbage_collected(self):
+        class Study:
+            pass
+
+        study = Study()
+        study.archive = simul.ParetoArchive(["max"])
+        study.archive.insert(1, study, [1.0])
+        alive = weakref.ref(study)
+        del study
+        gc.collect()
+        self.assertIsNone(alive())
+
     @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX timers")
     def test_signal_handler_exception_pauses_a_run_that_was_quiet_before(self):
         busy_from = 2**40

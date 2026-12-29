@@ -291,6 +291,17 @@ struct PyMessage {
 
 #[pymethods]
 impl PyMessage {
+    /// Shows the garbage collector the payload, which may refer to an agent
+    /// that keeps this message.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.payload.traverse(&visit)
+    }
+
+    /// Drops the payload to break a reference cycle.
+    fn __clear__(&mut self) {
+        self.payload = PyPayload::None;
+    }
+
     /// Returns the message payload.
     #[getter]
     fn payload(&self, py: Python<'_>) -> Py<PyAny> {
@@ -2517,6 +2528,23 @@ struct PyParetoArchive {
 
 #[pymethods]
 impl PyParetoArchive {
+    /// Shows the garbage collector the payloads, which may refer back to this
+    /// archive.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for entry in self.inner.frontier() {
+            visit.call(&entry.payload)?;
+        }
+
+        Ok(())
+    }
+
+    /// Drops the payloads to break a reference cycle.
+    fn __clear__(&mut self) {
+        if let Ok(empty) = ParetoArchive::new(self.inner.directions().to_vec()) {
+            self.inner = empty;
+        }
+    }
+
     /// Creates an archive from direction strings (`"max"` or `"min"`).
     #[new]
     fn new(directions: Vec<String>) -> PyResult<Self> {
