@@ -96,9 +96,9 @@ The model's job is to show how much of the rent has to come from the bar.
 ### Friction
 
 Parties and orders travel as variants of the model's message enum. A two-year run
-at minute ticks is about a million ticks per replication, which makes the
-next-event skip in `TODO.org` the main performance lever for this class of
-model.
+at minute ticks is about a million ticks per replication. The engine skips
+ticks in which no agent has work, so agents that sleep until their next event
+instead of polling are the main performance lever for this class of model.
 
 ## Hospitality and consumer
 
@@ -242,7 +242,5 @@ model.
 1. The billiards cafe. It exercises the whole `experiment` module, connects to
    the nine-ball example through the tournament scheduler, and the
    ruin-probability output is a question a real operator would pay to answer.
-2. Retry storms. A two-state system that fails to recover is the clearest
-   argument for discrete-event simulation over averages.
-3. Bus bunching or the beer distribution game. Both are short, visual, and
+2. Bus bunching or the beer distribution game. Both are short, visual, and
    well known, which makes them good README material.
