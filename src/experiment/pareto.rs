@@ -669,6 +669,11 @@ pub fn dominates(left: &[f64], right: &[f64], directions: &[ObjectiveDirection])
     strictly_better
 }
 
+/// Most candidate IDs [`select_pareto_frontier`] reserves space for up front;
+/// longer inputs grow the set on demand. An endless input can still end in an
+/// error, and promises `usize::MAX` candidates.
+const MAX_ID_RESERVATION: usize = 1 << 16;
+
 /// Filters an iterator of `(CandidateId, payload, objectives)` down to its
 /// exact Pareto frontier in ascending [`CandidateId`] order.
 ///
@@ -684,7 +689,7 @@ pub fn select_pareto_frontier<C>(
     let mut archive = ParetoArchive::new(directions.to_vec())?;
     let candidates = candidates.into_iter();
     let mut seen = FxHashSet::default();
-    seen.reserve(candidates.size_hint().0);
+    seen.reserve(candidates.size_hint().0.min(MAX_ID_RESERVATION));
 
     for (id, payload, objectives) in candidates {
         if !seen.insert(id) {
@@ -798,6 +803,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_endless_input_fails_at_its_first_repeated_candidate() {
+        let candidates = (0..).map(|step| (CandidateId::new(step % 3), (), vec![1.0]));
+
+        assert_eq!(
+            Err(ParetoError::DuplicateCandidate(CandidateId::new(0))),
+            select_pareto_frontier(&[ObjectiveDirection::Maximize], candidates)
+        );
     }
 
     #[test]
