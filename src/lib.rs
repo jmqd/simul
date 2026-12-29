@@ -162,6 +162,10 @@ const SPARSE_SCHEDULE_MIN_AGENTS: usize = 16;
 /// one such run after another.
 const SPARSE_SCHEDULE_MIN_TICKS: DiscreteTime = 2;
 
+/// Runs of at most this many agent visits in all also visit every agent, since
+/// even the smallest schedule costs a few thousand instructions to build.
+const SPARSE_SCHEDULE_MIN_VISITS: u64 = 256;
+
 /// Returns how many agents must be ready before visits turn dense. From 20 to
 /// 20,000 agents, visiting all of them is cheaper once about a third run; the
 /// margin keeps small simulations from switching on chance alone.
@@ -685,11 +689,15 @@ impl Scheduler {
         asleep_cycles_metric: bool,
         has_predicate_halt: bool,
     ) -> Self {
+        let ticks = stop_at.saturating_sub(now);
+        let visits = ticks.saturating_mul(agents.len() as u64);
+
         // Few or small scans are cheaper than maintaining the schedule, and a
         // `Halt::When` predicate can inspect `asleep_cycle_count` before any
         // tick, so either keeps dense scans.
         if agents.len() > SPARSE_SCHEDULE_MIN_AGENTS
-            && stop_at.saturating_sub(now) > SPARSE_SCHEDULE_MIN_TICKS
+            && ticks > SPARSE_SCHEDULE_MIN_TICKS
+            && visits > SPARSE_SCHEDULE_MIN_VISITS
             && !(asleep_cycles_metric && has_predicate_halt)
         {
             Self::Sparse(Box::new(SparseSchedule::new(
