@@ -66,3 +66,7 @@ assert branch_b.agent("actor").reward > branch_a.agent("actor").reward
   `RuntimeError` and leaves `mode` at `"failed"`.
 - Ctrl-C also stops runs that execute no Python agents. Such a run pauses
   between ticks, and calling a run method again continues it.
+- A `Simulation` belongs to the thread that created it. Using it from another
+  thread raises `pyo3_runtime.PanicException`, which is not an `Exception`, and
+  dropping its last reference there leaks it. Create, run, and drop each
+  simulation in one thread.
