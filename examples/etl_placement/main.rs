@@ -934,11 +934,9 @@ mod tests {
         (name.to_owned(), config)
     }
 
-    /// Copies `tables` tables of `rows` rows under load, then drains; checks
-    /// that every group committed after its table's snapshot became durable,
-    /// each row once unless a fault replayed it.
-    fn assert_sync_loses_nothing(tables: usize, rows: u64, faults: FaultPlan) {
-        let faultless = faults.first_fault().is_none();
+    /// A run that copies `tables` tables of `rows` rows under load, then
+    /// drains.
+    fn sync_under_load(tables: usize, rows: u64) -> Config {
         let mut config = Config::baseline(Placement::WithSource);
         config.copy_tables = vec![
             TableSpec {
@@ -955,7 +953,14 @@ mod tests {
         config.workload_until = Some(ticks(4.0));
         config.duration = ticks(8.0);
         config.audit_delivery = true;
-        config.faults = faults;
+
+        config
+    }
+
+    /// Checks that every group committed after its table's snapshot became
+    /// durable, each row once unless a fault replayed it.
+    fn assert_loses_nothing(config: Config) {
+        let faultless = config.faults.first_fault().is_none();
 
         for (_, placement, records) in run_scenarios(&[("copy".to_owned(), config)], 1) {
             for record in records {
@@ -983,25 +988,29 @@ mod tests {
     /// Equal tables finish copying together, so their catch-ups overlap.
     #[test]
     fn overlapping_catch_ups_lose_no_committed_transaction() {
-        assert_sync_loses_nothing(2, 2_000, FaultPlan::default());
+        assert_loses_nothing(sync_under_load(2, 2_000));
     }
 
     /// A small table has fewer rows than the copy has partitions.
     #[test]
     fn a_table_with_empty_partitions_finishes_copying() {
-        assert_sync_loses_nothing(1, 3, FaultPlan::default());
+        assert_loses_nothing(sync_under_load(1, 3));
+    }
+
+    /// The source reads barely faster than the load commits, so most commits
+    /// take several reads, and the table hands over in the middle of one.
+    #[test]
+    fn a_commit_half_read_at_the_handover_keeps_its_rows() {
+        let mut config = sync_under_load(1, 2_000);
+        config.source.decode_rows_per_s = 6_000.0;
+        assert_loses_nothing(config);
     }
 
     #[test]
     fn a_copy_that_ends_while_apply_restarts_loses_no_committed_transaction() {
-        assert_sync_loses_nothing(
-            1,
-            400_000,
-            FaultPlan {
-                replication_resets: vec![ticks(2.5)],
-                ..FaultPlan::default()
-            },
-        );
+        let mut config = sync_under_load(1, 400_000);
+        config.faults.replication_resets = vec![ticks(2.5)];
+        assert_loses_nothing(config);
     }
 
     #[test]
