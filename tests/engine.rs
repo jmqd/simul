@@ -322,6 +322,48 @@ fn in_progress_message_stays_queued_until_completed() {
     assert_eq!(simulation.time(), 4);
 }
 
+/// Finishes its first message on its second try and counts what each
+/// `on_tick` finds queued.
+#[derive(Clone, Debug, Default)]
+struct QueueWatcher {
+    attempts: u32,
+    queued: Vec<usize>,
+}
+
+impl Agent for QueueWatcher {
+    fn on_message(&mut self, ctx: &mut AgentContext, _msg: &Message) {
+        self.attempts += 1;
+
+        if self.attempts == 1 {
+            ctx.set_processing_status(MessageProcessingStatus::InProgress);
+        }
+    }
+
+    fn on_tick(&mut self, ctx: &mut AgentContext) {
+        self.queued.push(ctx.state().queue.len());
+    }
+}
+
+#[test]
+fn on_tick_finds_an_in_progress_message_back_in_the_queue_under_every_drain() {
+    use simul::agent::MessageDrain;
+
+    let one = std::num::NonZeroUsize::MIN;
+
+    for drain in [MessageDrain::One, MessageDrain::UpTo(one)] {
+        let mut simulation = Simulation::builder(Halt::AtTime(3))
+            .agent(
+                AgentInitializer::proactive("watcher", QueueWatcher::default())
+                    .initial_queue([Message::new(0, ()), Message::new(0, ())])
+                    .drain_messages(drain),
+            )
+            .build_or_panic();
+        simulation.run();
+        let watcher: &QueueWatcher = agent_as(&simulation, "watcher");
+        assert_eq!(vec![2, 1, 0], watcher.queued, "{drain:?}");
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Drawer(Arc<std::sync::Mutex<Vec<u64>>>);
 

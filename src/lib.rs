@@ -1037,29 +1037,66 @@ fn visit_awake_agent<M>(
     }
     let mut ctx = tick.context(&agent.state, &agent.name, peers, handle, 0, None);
     agent.agent.on_message(&mut ctx, &msg);
-    let status = ctx.message_processing_status;
-    if proactive {
-        ctx.message_processing_status = MessageProcessingStatus::Done;
-        agent.agent.on_tick(&mut ctx);
-    }
-    let requested_sleep = ctx.requested_sleep();
-    match status {
+
+    let requested_sleep = match ctx.message_processing_status {
         MessageProcessingStatus::InProgress => {
+            let calls = ctx.calls;
+            let requested_sleep = ctx.requested_sleep();
             agent.state.queue.push_front(msg);
             if tick.queue_depth_metric {
                 // The message is back in the queue from the next tick on.
                 agent.record_queue_depth(tick.meta.time.saturating_add(1));
             }
+
+            if proactive {
+                tick_with_message_in_progress(agent, peers, handle, calls, requested_sleep, tick)
+            } else {
+                requested_sleep
+            }
         }
         MessageProcessingStatus::Done => {
+            if proactive {
+                agent.agent.on_tick(&mut ctx);
+            }
+
+            let requested_sleep = ctx.requested_sleep();
+
             if let Some(trace) = tick.trace.as_deref_mut() {
                 push_trace_consumed(trace, tick.meta.time, handle, &msg, agent.state.queue.len());
             }
             agent.record_consumed(msg, tick.meta.time);
+
+            requested_sleep
         }
-    }
+    };
     apply_requested_sleep(agent, handle, wake_mode, requested_sleep, tick);
     (true, requested_sleep)
+}
+
+/// Runs `on_tick` for a proactive agent whose message stays in progress. The
+/// context of `on_message` borrows the queue without that message, so `on_tick`
+/// gets a new one that continues its `calls` and `requested_sleep`. Returns
+/// the sleep then requested.
+#[inline(never)]
+fn tick_with_message_in_progress<M>(
+    agent: &mut SimulationAgent<M>,
+    peers: Option<&Peers<'_, M>>,
+    handle: usize,
+    calls: u64,
+    requested_sleep: Option<DiscreteTime>,
+    tick: &mut Tick<'_, M>,
+) -> Option<DiscreteTime> {
+    let mut ctx = tick.context(
+        &agent.state,
+        &agent.name,
+        peers,
+        handle,
+        calls,
+        requested_sleep,
+    );
+    agent.agent.on_tick(&mut ctx);
+
+    ctx.requested_sleep()
 }
 
 /// Visits one agent in handle order: wakes it when due, runs its callback, and
