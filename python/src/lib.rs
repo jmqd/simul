@@ -456,6 +456,10 @@ const FIRST_SLICE_TICKS: u64 = 1024;
 /// lets other Python threads in.
 const SLICE_GOAL: Duration = Duration::from_millis(20);
 
+/// Addition to `SLICE_GOAL` for each agent and delayed message. Starting a
+/// slice visits all of them, which must stay a small part of the slice.
+const SLICE_GOAL_PER_ITEM: Duration = Duration::from_nanos(200);
+
 /// Smallest `timer_map` size at which fired timers are pruned.
 const TIMER_PRUNE_MIN: usize = 64;
 
@@ -1047,7 +1051,11 @@ impl PySimulation {
                 break outcome;
             }
 
-            if started.elapsed() < SLICE_GOAL {
+            let items = sim.agents().len() + sim.in_flight().len();
+            let items = u32::try_from(items).unwrap_or(u32::MAX);
+            let goal = SLICE_GOAL + SLICE_GOAL_PER_ITEM.saturating_mul(items);
+
+            if started.elapsed() < goal {
                 slice = slice.saturating_mul(2);
             } else {
                 slice = (slice / 2).max(1);
