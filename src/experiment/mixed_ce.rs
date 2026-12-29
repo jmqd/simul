@@ -542,10 +542,10 @@ impl MixedCrossEntropyOptimizer {
         match self.dims.get(dimension)? {
             DimState::Continuous {
                 lower, upper, mean, ..
-            }
-            | DimState::Circular {
+            } => Some(denormalize_linear(*mean, *lower, *upper)),
+            DimState::Circular {
                 lower, upper, mean, ..
-            } => Some(denormalize(*mean, *lower, *upper)),
+            } => Some(denormalize_circular(*mean, *lower, *upper)),
             DimState::Integer { min, max, mean, .. } => {
                 Some(mean.mul_add(integer_bins(*min, *max), *min as f64 - 0.5))
             }
@@ -930,7 +930,7 @@ fn sample_dim<Random: Rng + ?Sized>(state: &DimState, rng: &mut Random) -> Mixed
             }
             let z: f64 = rng.sample(StandardNormal);
             let u = reflect_unit(std.mul_add(z, *mean));
-            MixedValue::Continuous(denormalize(u, *lower, *upper).clamp(*lower, *upper))
+            MixedValue::Continuous(denormalize_linear(u, *lower, *upper))
         }
         DimState::Circular {
             lower,
@@ -941,13 +941,7 @@ fn sample_dim<Random: Rng + ?Sized>(state: &DimState, rng: &mut Random) -> Mixed
         } => {
             let z: f64 = rng.sample(StandardNormal);
             let u = wrap_unit(std.mul_add(z, *mean));
-            let val = denormalize(u, *lower, *upper);
-            let clamped = if val >= *upper {
-                *lower
-            } else {
-                val.max(*lower)
-            };
-            MixedValue::Continuous(clamped)
+            MixedValue::Continuous(denormalize_circular(u, *lower, *upper))
         }
         DimState::Categorical { probabilities, .. } => {
             let u: f64 = rng.random();
@@ -1052,10 +1046,28 @@ fn normalize_to_unit(value: f64, lower: f64, upper: f64) -> f64 {
     ((value - lower) / (upper - lower)).clamp(0.0, 1.0)
 }
 
-/// Maps `unit` in `[0, 1]` onto `[lower, upper]`.
+/// Maps `unit` in `[0, 1]` onto `[lower, upper]`, up to rounding.
 #[inline]
 fn denormalize(unit: f64, lower: f64, upper: f64) -> f64 {
     unit.mul_add(upper - lower, lower)
+}
+
+/// Maps `unit` in `[0, 1]` onto `[lower, upper]`.
+#[inline]
+fn denormalize_linear(unit: f64, lower: f64, upper: f64) -> f64 {
+    denormalize(unit, lower, upper).clamp(lower, upper)
+}
+
+/// Maps `unit` in `[0, 1)` onto the period `[lower, upper)`.
+#[inline]
+fn denormalize_circular(unit: f64, lower: f64, upper: f64) -> f64 {
+    let value = denormalize(unit, lower, upper);
+
+    if value >= upper {
+        lower
+    } else {
+        value.max(lower)
+    }
 }
 
 /// Reflects an arbitrary finite real into `[0, 1]`.
@@ -1226,6 +1238,45 @@ mod tests {
         assert_eq!(0, opt.generation());
         assert_eq!(None, opt.best());
         assert_ne!("", err.to_string());
+    }
+
+    /// Builds a one-dimensional optimizer that refits fully to every sample.
+    fn full_refit(dimension: MixedDimension) -> MixedCrossEntropyOptimizer {
+        let config = MixedCrossEntropyConfig::new(vec![dimension])
+            .with_elite_fraction(1.0)
+            .with_learning_rate(1.0);
+
+        MixedCrossEntropyOptimizer::new(&config).expect("valid config")
+    }
+
+    #[test]
+    fn the_reported_mean_lies_within_the_dimension_bounds() {
+        for (lower, upper) in [(-820.6, 163.8), (-755.3, 929.1), (250.2, 891.9)] {
+            let opt = full_refit(MixedDimension::Continuous {
+                lower,
+                upper,
+                initial_mean: Some(upper),
+                initial_std: None,
+                min_std: None,
+            });
+            let mean = opt.dimension_mean(0).expect("mean");
+            assert!(
+                (lower..=upper).contains(&mean),
+                "[{lower}, {upper}]: {mean}"
+            );
+        }
+
+        for (lower, upper) in [(-335.3, 415.4), (-383.0, 350.7), (-633.2, 792.1)] {
+            let opt = full_refit(MixedDimension::Circular {
+                lower,
+                upper,
+                initial_mean: Some(upper.next_down()),
+                initial_std: None,
+                min_std: None,
+            });
+            let mean = opt.dimension_mean(0).expect("mean");
+            assert!((lower..upper).contains(&mean), "[{lower}, {upper}): {mean}");
+        }
     }
 
     #[test]
