@@ -2045,8 +2045,8 @@ impl<M> Simulation<M> {
         mut schedule: Option<&mut SparseSchedule>,
         next_time: DiscreteTime,
     ) -> Option<Box<TickStop>> {
-        let has_cancellations = std::mem::replace(&mut command_buffer.has_cancellations, false);
-        let cancelled_next_tick = if has_cancellations {
+        let cancels_due_timer = std::mem::replace(&mut command_buffer.cancels_due_timer, false);
+        let cancelled_next_tick = if cancels_due_timer {
             self.cancel_due_timers(&command_buffer.specials, next_time)
         } else {
             Vec::new()

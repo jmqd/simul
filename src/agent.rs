@@ -463,8 +463,8 @@ pub(crate) struct CommandBuffer<M> {
     /// Infrequent commands paired with `sends.len()` at issue time so draining
     /// interleaves them in exact issue order.
     pub(crate) specials: Vec<(usize, SpecialCommand)>,
-    /// Whether `specials` contains any [`SpecialCommand::CancelTimer`].
-    pub(crate) has_cancellations: bool,
+    /// Whether `specials` cancels a timer that arrives by the next tick.
+    pub(crate) cancels_due_timer: bool,
 }
 
 impl<M> CommandBuffer<M> {
@@ -473,7 +473,7 @@ impl<M> CommandBuffer<M> {
         Self {
             sends: Vec::new(),
             specials: Vec::new(),
-            has_cancellations: false,
+            cancels_due_timer: false,
         }
     }
 
@@ -1086,7 +1086,8 @@ impl<'a, M> AgentContext<'a, M> {
     /// cancelled, or unknown timer is a no-op.
     #[inline]
     pub fn cancel_timer(&mut self, timer: TimerId) {
-        self.commands.has_cancellations = true;
+        // Later timers can wait until the command buffer is drained.
+        self.commands.cancels_due_timer |= timer.arrival <= self.meta.time + 1;
         self.commands.push_special(SpecialCommand::CancelTimer {
             sender: self.id,
             timer,
