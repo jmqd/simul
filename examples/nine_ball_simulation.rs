@@ -1,7 +1,7 @@
 //! An example of running simulations for different billiards rule sets.
 use rand::prelude::*;
 use rand_distr::weighted::WeightedIndex;
-use simul::agent::{Agent, AgentContext, AgentInitializer};
+use simul::agent::{Agent, AgentContext, AgentId, AgentInitializer};
 use simul::experiment::{CandidateId, FixedReplications, MasterSeed, TrialContext, TrialRecord};
 use simul::message::Message;
 use simul::{Halt, Simulation};
@@ -45,17 +45,17 @@ struct NineBallPlayer {
     run_out_distribution: Arc<WeightedIndex<usize>>,
     winning_threshold: u8,
     score: u8,
-    opponent_name: String,
+    opponent: AgentId,
 }
 
 impl NineBallPlayer {
-    /// Creates a scoreless player who hands the table to `opponent_name`.
+    /// Creates a scoreless player who hands the table to `opponent`.
     fn new(
         rules: Rules,
         winning_threshold: u8,
         luck_chance: f32,
         run_out_distribution: &Arc<WeightedIndex<usize>>,
-        opponent_name: &str,
+        opponent: AgentId,
     ) -> Self {
         Self {
             rules,
@@ -63,7 +63,7 @@ impl NineBallPlayer {
             run_out_distribution: Arc::clone(run_out_distribution),
             winning_threshold,
             score: 0,
-            opponent_name: opponent_name.to_owned(),
+            opponent,
         }
     }
 
@@ -92,12 +92,12 @@ impl Agent<u8> for NineBallPlayer {
 
         // If the player gets lucky, they get another turn.
         let next_turn = if rng.random_range(0.0..1.0) > (1.0 - self.luck_chance) {
-            ctx.name()
+            ctx.id()
         } else {
-            &self.opponent_name
+            self.opponent
         };
 
-        ctx.send(next_turn, ball);
+        ctx.send_to(next_turn, ball);
     }
 }
 
@@ -111,20 +111,21 @@ fn simulate_match(
     seed: u64,
 ) -> bool {
     let winning_threshold = rules.winning_threshold();
-    let alice = NineBallPlayer::new(rules, winning_threshold, 0.0, alice_dist, "john");
-    let john = NineBallPlayer::new(rules, winning_threshold, luck_chance, john_dist, "alice");
+    // Agents take their ids from the order they are added in below.
+    let (alice_id, john_id) = (AgentId::new(0), AgentId::new(1));
+    let alice = NineBallPlayer::new(rules, winning_threshold, 0.0, alice_dist, john_id);
+    let john = NineBallPlayer::new(rules, winning_threshold, luck_chance, john_dist, alice_id);
 
     let opening = |player| (player == starting_player).then(|| Message::new(0, 1));
-    let mut sim = Simulation::builder(Halt::when(|s: &Simulation<u8>| {
-        s.all_agents(|a| a.state.queue.is_empty())
-    }))
-    .seed(MasterSeed::from_u64(seed))
-    .agents([
-        AgentInitializer::reactive("alice", alice).initial_queue(opening(0)),
-        AgentInitializer::reactive("john", john).initial_queue(opening(1)),
-    ])
-    .build()
-    .unwrap_or_else(|error| panic!("{error}"));
+    // Every turn sends the next one until the winning turn halts the match.
+    let mut sim = Simulation::builder(Halt::Never)
+        .seed(MasterSeed::from_u64(seed))
+        .agents([
+            AgentInitializer::reactive("alice", alice).initial_queue(opening(0)),
+            AgentInitializer::reactive("john", john).initial_queue(opening(1)),
+        ])
+        .build()
+        .unwrap_or_else(|error| panic!("{error}"));
     sim.run();
 
     sim.find_agent(|agent| {
@@ -235,7 +236,7 @@ mod tests {
                     winning_threshold,
                     0.0,
                     &run_out_distribution,
-                    "opponent",
+                    AgentId::new(1),
                 ),
             );
             let mut simulation = Simulation::builder(Halt::AtTime(2))
