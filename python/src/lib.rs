@@ -294,7 +294,7 @@ struct PyAgentContext {
     time: u64,
     #[pyo3(get)]
     queue_len: usize,
-    peer_ids: Arc<FxHashMap<String, u32>>,
+    peer_ids: Arc<Py<PyDict>>,
     seed: u64,
     stream_root: Option<AgentStreams>,
     call_index: u64,
@@ -333,8 +333,8 @@ impl PyAgentContext {
     }
 
     /// Resolves another agent's numeric ID by name, or `None` if unknown.
-    fn agent_id(&self, name: &str) -> Option<u32> {
-        self.peer_ids.get(name).copied()
+    fn agent_id<'py>(&self, name: &Bound<'py, PyString>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.peer_ids.bind(name.py()).get_item(name)
     }
 
     /// Draws a deterministic uniform float in `[0.0, 1.0)` from this tick's stream.
@@ -348,19 +348,14 @@ impl PyAgentContext {
     }
 
     /// Queues a message to `target` (by agent name) for end-of-tick delivery.
-    fn send(&mut self, target: &str, payload: &Bound<'_, PyAny>) {
+    fn send(&mut self, target: &Bound<'_, PyString>, payload: &Bound<'_, PyAny>) -> PyResult<()> {
         let py_payload = PyPayload::from_py(payload);
-        let resolved = self
-            .peer_ids
-            .get(target)
-            .and_then(|&target_id| target_agent_id(target_id).ok());
-        if let Some(target_id) = resolved {
-            self.actions
-                .push(PendingAction::SendTo(target_id, py_payload));
-        } else {
-            self.actions
-                .push(PendingAction::SendByName(target.to_owned(), py_payload));
-        }
+        self.actions.push(match self.agent_id(target)? {
+            Some(id) => PendingAction::SendTo(target_agent_id(id.extract()?)?, py_payload),
+            None => PendingAction::SendByName(target.to_cow()?.into_owned(), py_payload),
+        });
+
+        Ok(())
     }
 
     /// Queues a message to `target_id` for end-of-tick delivery.
@@ -470,7 +465,9 @@ struct PyCustomAgent {
     obj: Py<PyAny>,
     name: Arc<str>,
     py_name: Option<Py<PyString>>,
-    peer_ids: Arc<FxHashMap<String, u32>>,
+    /// Every agent's ID by name; a `dict`, so that looking up a Python string
+    /// uses its cached hash. Never changes once built.
+    peer_ids: Arc<Py<PyDict>>,
     seed_slot: Arc<AtomicU64>,
     cached_streams: Option<(u64, AgentStreams)>,
     last_rng_tick: Option<u64>,
@@ -895,7 +892,7 @@ struct PySimulation {
 fn build_agent_initializer(
     py: Python<'_>,
     spec: &PendingAgentSpec,
-    peer_ids: &Arc<FxHashMap<String, u32>>,
+    peer_ids: &Arc<Py<PyDict>>,
     seed_slot: &Arc<AtomicU64>,
     error_slot: &Arc<Mutex<Option<PyErr>>>,
 ) -> PyResult<AgentInitializer<PyPayload>> {
@@ -964,11 +961,6 @@ impl PySimulation {
     fn ensure_built(&mut self) -> PyResult<&mut Simulation<PyPayload>> {
         if self.built.is_none() {
             let halt = self.halt_time.map_or(Halt::Never, Halt::AtTime);
-            let mut peer_ids = FxHashMap::default();
-            for (index, spec) in self.pending.iter().enumerate() {
-                peer_ids.insert(spec.name.clone(), u32::try_from(index).unwrap_or(u32::MAX));
-            }
-            let peer_ids = Arc::new(peer_ids);
             let seed_slot = Arc::new(AtomicU64::new(self.seed));
             self.seed_slot = Arc::clone(&seed_slot);
             let error_slot = Arc::new(Mutex::new(None));
@@ -986,6 +978,14 @@ impl PySimulation {
             }
 
             let agents = Python::attach(|py| {
+                let peer_ids = PyDict::new(py);
+
+                for (index, spec) in self.pending.iter().enumerate() {
+                    peer_ids.set_item(&spec.name, index)?;
+                }
+
+                let peer_ids = Arc::new(peer_ids.unbind());
+
                 self.pending
                     .iter()
                     .map(|spec| {
