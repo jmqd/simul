@@ -959,7 +959,10 @@ fn sample_dim<Random: Rng + ?Sized>(state: &DimState, rng: &mut Random) -> Mixed
                     return MixedValue::Category(index);
                 }
             }
-            MixedValue::Category(probabilities.len() - 1)
+
+            // The rounded sum can fall short of a draw just below one.
+            let last_possible = probabilities.iter().rposition(|&prob| prob > 0.0);
+            MixedValue::Category(last_possible.unwrap_or(0))
         }
         DimState::Integer {
             min,
@@ -1322,6 +1325,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_draw_just_below_one_never_picks_an_impossible_category() {
+        /// Generator whose uniform draws are all `1 - 2^-53`.
+        struct Highest;
+        impl rand::TryRng for Highest {
+            type Error = std::convert::Infallible;
+
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                Ok(u32::MAX)
+            }
+
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                Ok(u64::MAX)
+            }
+
+            fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Self::Error> {
+                bytes.fill(u8::MAX);
+                Ok(())
+            }
+        }
+
+        // 0.7 + 0.2 + 0.1 rounds to less than one.
+        let mut opt = full_refit(MixedDimension::categorical_with_floor(4, 0.0));
+        let mut samples: Vec<_> = [0, 0, 0, 0, 0, 0, 0, 1, 1, 2]
+            .into_iter()
+            .map(|category| MixedCrossEntropySample::new(vec![MixedValue::Category(category)], 1.0))
+            .collect();
+        opt.tell(&mut samples).expect("tell");
+        let impossible = opt.categorical_probabilities(0).expect("probabilities")[3];
+        assert_eq!(0.0_f64.to_bits(), impossible.to_bits());
+        assert_eq!(vec![MixedValue::Category(2)], opt.ask(&mut Highest));
     }
 
     #[test]
