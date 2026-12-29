@@ -390,14 +390,15 @@ impl QuantileSummary {
     pub fn merged(&self, other: &Self) -> Self {
         let mut combined = Vec::with_capacity(self.sorted.len() + other.sorted.len());
         let (mut i, mut j) = (0, 0);
+
+        // Which side holds the smaller value is unpredictable, so advance both
+        // indices by arithmetic instead of a branch the CPU would mispredict.
         while i < self.sorted.len() && j < other.sorted.len() {
-            if self.sorted[i] > other.sorted[j] {
-                combined.push(other.sorted[j]);
-                j += 1;
-            } else {
-                combined.push(self.sorted[i]);
-                i += 1;
-            }
+            let (left, right) = (self.sorted[i], other.sorted[j]);
+            let take_right = left > right;
+            combined.push(if take_right { right } else { left });
+            j += usize::from(take_right);
+            i += usize::from(!take_right);
         }
         combined.extend_from_slice(&self.sorted[i..]);
         combined.extend_from_slice(&other.sorted[j..]);
