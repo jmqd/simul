@@ -23,24 +23,25 @@ set style line 2 lc rgb MEN lw 2.5
 
 # How long people stay.
 set output OUT."/stall-stays.svg"
-set title "How long people stay in a ".VENUE." toilet stall, Japan"
-set xlabel "Minutes in the stall" textcolor rgb INK
-set ylabel "% of stays, per 15 seconds" textcolor rgb INK
+set title "distribution of time spent in a ".VENUE." toilet stall, japan"
+set xlabel "minutes in the stall" textcolor rgb INK
+# Each point is the share of stays in a 15-second window.
+set ylabel "% of stays" textcolor rgb INK
 set xrange [0:12]
 set xtics 2
 set yrange [0:*]
-plot file("women", "stays") skip 1 using ($1/60):2 with lines ls 1 title "Women", \
-     file("men", "stays") skip 1 using ($1/60):2 with lines ls 2 title "Men"
+plot file("women", "stays") skip 1 using ($1/60):2 with lines ls 1 title "women", \
+     file("men", "stays") skip 1 using ($1/60):2 with lines ls 2 title "men"
 
 # Average stay, and how much it differs between washrooms.
 set output OUT."/stall-mean.svg"
-set title "Average stay at a ".VENUE." in Japan, with 80% range"
-set xlabel "Minutes in the stall"
+set title "average stay at a ".VENUE." in japan, with 80% range"
+set xlabel "minutes in the stall"
 unset ylabel
 set xrange [0:7.5]
 set xtics 1
 set yrange [0.4:2.6]
-set ytics ("Women" 2, "Men" 1)
+set ytics ("women" 2, "men" 1)
 unset grid
 set grid xtics lc rgb "#d4d3cb" lt 1 lw 0.6
 unset key
@@ -52,9 +53,9 @@ plot file("women", "mean") skip 1 using ($1/60):(2):($2/60):($3/60) with xerrorb
 
 # Wait by line length.
 set output OUT."/stall-wait.svg"
-set title "Typical wait behind a line for ".STALLS." ".VENUE." toilet stalls, Japan"
-set xlabel "People ahead of you"
-set ylabel "Minutes until you get a stall" textcolor rgb INK
+set title "typical wait behind a line for ".STALLS." ".VENUE." toilet stalls, japan"
+set xlabel "people ahead of you"
+set ylabel "minutes until you get a stall" textcolor rgb INK
 set xrange [0:20]
 set xtics 5
 set yrange [0:*]
@@ -62,5 +63,5 @@ set ytics auto
 unset grid
 set grid ytics lc rgb "#d4d3cb" lt 1 lw 0.6
 set key top left textcolor rgb INK samplen 3 spacing 1.2 reverse Left
-plot file("men", "wait") skip 1 using 1:($3/60) with lines ls 2 title "Men", \
-     file("women", "wait") skip 1 using 1:($3/60) with lines ls 1 title "Women"
+plot file("men", "wait") skip 1 using 1:($3/60) with lines ls 2 title "men", \
+     file("women", "wait") skip 1 using 1:($3/60) with lines ls 1 title "women"
