@@ -59,7 +59,8 @@ impl Agent<usize> for ProductivityRecorder {
 }
 
 fn main() {
-    let mut simulation = Simulation::builder(Halt::AtTime(128))
+    // Eight whole work days, so that every recorded block has run in full.
+    let mut simulation = Simulation::builder(Halt::AtTime(8 * 18))
         .agents([
             AgentInitializer::proactive(
                 "developer",
