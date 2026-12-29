@@ -15,6 +15,12 @@ pub(crate) const DEFAULT_BURST_START_MS: DiscreteTime = 4_000;
 /// Default traffic burst end tick (ms).
 pub(crate) const DEFAULT_BURST_END_MS: DiscreteTime = 6_000;
 
+/// Longest base duration of one fast query (ms); draws are clamped to it.
+pub(crate) const MAX_FAST_MS: f64 = 2_000.0;
+/// Longest base duration of one slow query (ms); draws are clamped to it.
+pub(crate) const MAX_SLOW_MS: f64 = 20_000.0;
+/// Longest external RPC (ms); draws are clamped to it.
+pub(crate) const MAX_RPC_MS: f64 = 10_000.0;
 /// Highest burst arrival rate (req/s). Arrivals per tick come from a product
 /// of uniforms compared with `exp(-lambda)`, which must stay a normal float.
 const MAX_BURST_RPS: f64 = 500_000.0;
@@ -385,6 +391,18 @@ fn validate_config(cfg: &CliConfig) -> Result<(), CliError> {
         w.rps * w.burst_mult > MAX_BURST_RPS,
         "--rps times --burst-mult must be at most 500000",
     )?;
+    reject(
+        !(1.0..=MAX_FAST_MS).contains(&w.fast_ms),
+        "--fast-ms must be in [1, 2000]",
+    )?;
+    reject(
+        !(1.0..=MAX_SLOW_MS).contains(&w.slow_ms),
+        "--slow-ms must be in [1, 20000]",
+    )?;
+    reject(
+        !(1.0..=MAX_RPC_MS).contains(&w.rpc_ms),
+        "--rpc-ms must be in [1, 10000]",
+    )?;
     let total_frac = w.slow_frac + w.rpc_hold_frac + w.nested_frac;
     reject(
         w.slow_frac < 0.0
@@ -442,4 +460,30 @@ POOL & APP SERVER:
 ENVIRONMENT:
   SIMUL_PERFETTO_OUT=<path>  Write Perfetto Chrome Trace JSON from the deadlock forensic replay"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parses `args` as if typed after the program name.
+    fn parse(args: &str) -> Result<CliConfig, CliError> {
+        parse_cli(
+            std::iter::once("connection_pool")
+                .chain(args.split_whitespace())
+                .map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn service_times_outside_the_modelled_range_are_refused() {
+        for flag in ["--fast-ms", "--slow-ms", "--rpc-ms"] {
+            for value in ["NaN", "-5", "0", "inf", "30000"] {
+                assert!(
+                    parse(&format!("{flag} {value}")).is_err(),
+                    "{flag} {value} was accepted"
+                );
+            }
+        }
+    }
 }

@@ -20,7 +20,7 @@ use simul::experiment::{Probability, TrialContext, TrialRng};
 use simul::message::Message;
 use simul::{DiscreteTime, Halt, Simulation, SimulationError, UnknownDestinationPolicy};
 
-use crate::config::{BulkheadMode, PoolingMode, SimSpec};
+use crate::config::{BulkheadMode, MAX_FAST_MS, MAX_RPC_MS, MAX_SLOW_MS, PoolingMode, SimSpec};
 
 /// Maximum queued incoming requests held by `AppServer` before fast 503 load shedding.
 const APP_BACKLOG_CAP: usize = 1024;
@@ -287,19 +287,19 @@ impl LoadGen {
         };
         #[allow(clippy::cast_possible_truncation)]
         let q1_base_ms = if class == RequestClass::Slow {
-            (w.slow_ms * slow_j).clamp(1.0, 20_000.0) as f32
+            (w.slow_ms * slow_j).clamp(1.0, MAX_SLOW_MS) as f32
         } else {
-            (w.fast_ms * fast_j1).clamp(1.0, 2_000.0) as f32
+            (w.fast_ms * fast_j1).clamp(1.0, MAX_FAST_MS) as f32
         };
         #[allow(clippy::cast_possible_truncation)]
         let q2_base_ms = if need_fast_j2 {
-            (w.fast_ms * fast_j2).clamp(1.0, 2_000.0) as f32
+            (w.fast_ms * fast_j2).clamp(1.0, MAX_FAST_MS) as f32
         } else {
             0.0
         };
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let rpc_ms = if need_rpc_j {
-            (w.rpc_ms * rpc_j).round().clamp(1.0, 10_000.0) as u16
+            (w.rpc_ms * rpc_j).round().clamp(1.0, MAX_RPC_MS) as u16
         } else {
             0
         };
@@ -1324,7 +1324,8 @@ pub(crate) fn evaluate_run(
     let mut sim = build_simulation_with_options(spec, ctx, false)?;
     sim.run();
     let end_time = sim.time();
-    let penalty_ms = (spec.pool.acquire_timeout_ms * 4).max(500) as f64;
+    let penalty_ms = spec.pool.acquire_timeout_ms.saturating_mul(4).max(500) as f64;
+
     let Some(pool) = sim
         .find_by_name("pool")
         .and_then(|a| a.downcast_ref::<ConnPool>())
