@@ -19,9 +19,9 @@ use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyStri
 use rustc_hash::FxHashMap;
 
 use simul_core::agent::{
-    Agent, AgentContext, AgentId, AgentInitializer, MessageDrain, MessageProcessingStatus,
-    SimulationAgent, TimerId, geometric_consumer, geometric_producer, periodic_consumer,
-    periodic_producer,
+    Agent, AgentContext, AgentId, AgentInitializer, AgentMode, MessageDrain,
+    MessageProcessingStatus, SimulationAgent, TimerId, geometric_consumer, geometric_producer,
+    periodic_consumer, periodic_producer,
 };
 use simul_core::experiment::{
     AgentStreams, BernoulliReducer, BernoulliSummary, CandidateId, FiniteValue, MasterSeed,
@@ -1027,10 +1027,10 @@ impl PySimulation {
     ) -> PyResult<PyRunOutcome> {
         let sim = self.ensure_built()?;
         let mut slice = FIRST_SLICE_TICKS;
+        let mut slice_start = sim.time();
         let outcome = loop {
             let started = Instant::now();
-            let slice_end = sim
-                .time()
+            let slice_end = slice_start
                 .checked_add(slice)
                 .filter(|&end| until.is_none_or(|until| end < until));
             let pause_at = slice_end.or(until);
@@ -1063,9 +1063,32 @@ impl PySimulation {
 
             py.check_signals()?;
             py.detach(|| {});
+            // Slices that grew over quiet ticks would last too long once the
+            // agents wake.
+            slice_start = Self::next_activity(sim);
         };
         self.take_callback_error()?;
         Ok(outcome?.into())
+    }
+
+    /// Returns the earliest tick from now on at which an agent can act or a
+    /// delayed message arrives, or the current tick if there is none.
+    fn next_activity(sim: &Simulation<PyPayload>) -> DiscreteTime {
+        let now = sim.time();
+        let agents = sim
+            .agents()
+            .iter()
+            .filter_map(|agent| match agent.state.mode {
+                AgentMode::Proactive => Some(now),
+                AgentMode::Reactive => (!agent.state.queue.is_empty()).then_some(now),
+                AgentMode::AsleepUntil { until, .. } => Some(until),
+                AgentMode::Dead => None,
+            });
+        let arrivals = sim
+            .in_flight()
+            .map(|message| message.queued_time.saturating_add(1));
+
+        agents.chain(arrivals).min().map_or(now, |at| at.max(now))
     }
 
     /// Reports how the last `Simulation::run` or `Simulation::run_until`

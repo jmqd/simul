@@ -63,6 +63,26 @@ class LockHoldingAgent:
         self.ticks += 1
 
 
+class Alarm(Exception):
+    pass
+
+
+def call_with_alarm(call):
+    """Calls `call`, during which a signal handler raises `Alarm`."""
+
+    def on_alarm(signum, frame):
+        raise Alarm
+
+    previous = signal.signal(signal.SIGVTALRM, on_alarm)
+    try:
+        # CPU time, so that a busy host cannot fire it before the call.
+        signal.setitimer(signal.ITIMER_VIRTUAL, 0.02)
+        call()
+    finally:
+        signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+        signal.signal(signal.SIGVTALRM, previous)
+
+
 class InvalidArgsAgent:
     def __init__(self):
         self.errors = {}
@@ -273,25 +293,12 @@ class TestSimulBindings(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX timers")
     def test_signal_handler_exception_pauses_a_run_without_python_agents(self):
-        class Alarm(Exception):
-            pass
-
-        def on_alarm(signum, frame):
-            raise Alarm
-
         halt_time = 10**9
         sim = simul.Simulation(halt_time=halt_time)
         sim.add_periodic_producer("producer", 100, "consumer")
         sim.add_periodic_consumer("consumer", 1)
-        previous = signal.signal(signal.SIGVTALRM, on_alarm)
-        try:
-            # CPU time, so that a busy host cannot fire it before the run.
-            signal.setitimer(signal.ITIMER_VIRTUAL, 0.02)
-            with self.assertRaises(Alarm):
-                sim.run()
-        finally:
-            signal.setitimer(signal.ITIMER_VIRTUAL, 0)
-            signal.signal(signal.SIGVTALRM, previous)
+        with self.assertRaises(Alarm):
+            call_with_alarm(sim.run)
         self.assertEqual(sim.mode, "paused")
         self.assertLess(sim.time, halt_time)
         resumed_at = sim.time
@@ -308,6 +315,16 @@ class TestSimulBindings(unittest.TestCase):
         del agent, sim
         gc.collect()
         self.assertIsNone(alive())
+
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX timers")
+    def test_signal_handler_exception_pauses_a_run_that_was_quiet_before(self):
+        busy_from = 2**40
+        sim = simul.Simulation(halt_time=busy_from + 2 * 10**7)
+        sim.add_periodic_producer("producer", 1, "consumer", asleep_until=busy_from)
+        sim.add_periodic_consumer("consumer", 1)
+        with self.assertRaises(Alarm):
+            call_with_alarm(sim.run)
+        self.assertEqual(sim.mode, "paused")
 
     def test_attribute_error_inside_a_callback_propagates(self):
         sim = simul.Simulation(halt_time=5)
