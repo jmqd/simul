@@ -113,6 +113,21 @@ class OversleepingAgent:
         ctx.sleep_for(2**64 - 2 - ctx.time)
 
 
+class RaisesAttributeErrorAgent:
+    def on_tick(self, ctx):
+        return self.never_assigned
+
+
+class GrowsOnTickAgent:
+    """Has no `on_tick` until its first message arrives."""
+
+    def __init__(self):
+        self.ticks = []
+
+    def on_message(self, ctx, msg):
+        self.on_tick = lambda ctx: self.ticks.append(ctx.time)
+
+
 class TimerChurnAgent:
     """Schedules many short timers so stale handles get pruned, while one
     long timer must stay cancellable across prunes."""
@@ -293,6 +308,20 @@ class TestSimulBindings(unittest.TestCase):
         del agent, sim
         gc.collect()
         self.assertIsNone(alive())
+
+    def test_attribute_error_inside_a_callback_propagates(self):
+        sim = simul.Simulation(halt_time=5)
+        sim.add_agent("bad", RaisesAttributeErrorAgent(), proactive=True)
+        with self.assertRaisesRegex(AttributeError, "never_assigned"):
+            sim.run()
+
+    def test_missing_callback_is_a_no_op_until_the_agent_gains_it(self):
+        sim = simul.Simulation(halt_time=6)
+        sim.add_agent("late", GrowsOnTickAgent(), proactive=True)
+        sim.run_until(3)
+        sim.push_message("late", "go")
+        self.assertEqual(sim.run().kind, "halted")
+        self.assertEqual(sim.agent("late").ticks, [3, 4, 5])
 
     def test_forensic_trace_raises_exceptions_from_the_replay(self):
         sim = simul.Simulation(halt_time=10)

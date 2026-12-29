@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyAttributeError, PyMemoryError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::ffi;
 use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
@@ -483,8 +485,9 @@ struct PyCustomAgent {
     error_slot: Arc<Mutex<Option<PyErr>>>,
     reusable_ctx: Option<Py<PyAgentContext>>,
     reusable_msg: Option<Py<PyMessage>>,
-    reusable_tick_args: Option<Py<PyTuple>>,
-    reusable_msg_args: Option<Py<PyTuple>>,
+    /// Whether the last calls of `on_tick` and `on_message` found no such
+    /// method, in which case the next one looks before it calls.
+    lacks_method: [bool; 2],
     actions_buf: Vec<PendingAction>,
 }
 
@@ -517,8 +520,7 @@ impl Clone for PyCustomAgent {
             error_slot: Arc::clone(&self.error_slot),
             reusable_ctx: None,
             reusable_msg: None,
-            reusable_tick_args: None,
-            reusable_msg_args: None,
+            lacks_method: self.lacks_method,
             actions_buf: Vec::new(),
         }
     }
@@ -572,13 +574,6 @@ impl PyCustomAgent {
         }
     }
 
-    /// Python reference count of the cached context when only this agent and
-    /// the cached argument tuples hold it.
-    fn expected_ctx_rc(&self) -> isize {
-        1 + isize::from(self.reusable_tick_args.is_some())
-            + isize::from(self.reusable_msg_args.is_some())
-    }
-
     /// Acquires a `Py<PyAgentContext>`, reusing the cached Python shell when no
     /// Python reference escaped the previous callback.
     #[allow(clippy::too_many_arguments)]
@@ -592,9 +587,8 @@ impl PyCustomAgent {
         stream_root: Option<AgentStreams>,
         actions: Vec<PendingAction>,
     ) -> PyResult<Py<PyAgentContext>> {
-        let expected_rc = self.expected_ctx_rc();
         if let Some(existing) = self.reusable_ctx.take() {
-            if py_refcnt(py, &existing) == expected_rc {
+            if py_refcnt(py, &existing) == 1 {
                 {
                     let mut b = existing.borrow_mut(py);
                     b.id = id;
@@ -610,9 +604,7 @@ impl PyCustomAgent {
                 return Ok(existing);
             }
         }
-        // No reusable ctx; discard cached arg tuples pointing at any old ctx.
-        self.reusable_tick_args = None;
-        self.reusable_msg_args = None;
+
         let py_name = self
             .py_name
             .get_or_insert_with(|| PyString::new(py, &self.name).unbind())
@@ -646,9 +638,9 @@ impl PyCustomAgent {
             .destination
             .map(|d| u32::try_from(d.index()).unwrap_or(u32::MAX));
         let payload = m.payload.clone_with_py(py);
-        let expected_rc = 1 + isize::from(self.reusable_msg_args.is_some());
+
         if let Some(existing) = self.reusable_msg.take() {
-            if py_refcnt(py, &existing) == expected_rc {
+            if py_refcnt(py, &existing) == 1 {
                 {
                     let mut b = existing.borrow_mut(py);
                     b.queued_time = m.queued_time;
@@ -659,7 +651,7 @@ impl PyCustomAgent {
                 return Ok(existing);
             }
         }
-        self.reusable_msg_args = None;
+
         Py::new(
             py,
             PyMessage {
@@ -671,42 +663,54 @@ impl PyCustomAgent {
         )
     }
 
-    /// Calls `method` with reusable argument tuples and recycles `PyMessage`
-    /// and argument tuples when Python did not retain external references.
-    fn call_method_reusing_args(
+    /// Returns whether the agent has no method `name`.
+    fn is_missing(&self, py: Python<'_>, name: &Bound<'_, PyString>) -> PyResult<bool> {
+        Ok(self.obj.bind(py).getattr_opt(name)?.is_none())
+    }
+
+    /// Calls method `name` with `ctx` and any `msg`, and does nothing if the
+    /// agent has no such method. Recycles the `PyMessage` when Python did not
+    /// retain it.
+    fn call_agent(
         &mut self,
         py: Python<'_>,
-        method: &Bound<'_, PyAny>,
+        name: &Bound<'_, PyString>,
         py_ctx: &Py<PyAgentContext>,
         msg: Option<&Message<PyPayload>>,
     ) -> PyResult<()> {
-        if let Some(m) = msg {
-            let py_msg = self.acquire_msg(py, m)?;
-            let args = match self.reusable_msg_args.take() {
-                Some(tuple) if py_refcnt(py, &tuple) == 1 => tuple,
-                _ => {
-                    PyTuple::new(py, [py_ctx.bind(py).as_any(), py_msg.bind(py).as_any()])?.unbind()
-                }
-            };
-            let res = method.call1(&args);
-            let tuple_sole = res.is_ok() && py_refcnt(py, &args) == 1;
-            if tuple_sole && py_refcnt(py, &py_msg) == 2 {
-                py_msg.borrow_mut(py).payload = PyPayload::None;
-                self.reusable_msg = Some(py_msg);
-                self.reusable_msg_args = Some(args);
+        let py_msg = msg.map(|m| self.acquire_msg(py, m)).transpose()?;
+        let msg_ptr = py_msg.as_ref().map_or(std::ptr::null_mut(), Py::as_ptr);
+        // SAFETY: the object, the name, and the arguments before the first
+        // NULL, which ends the list, are live Python objects. The call returns
+        // a new reference, or NULL with an exception set. Unlike looking the
+        // method up first, it needs no bound method or argument tuple.
+        let result = unsafe {
+            Bound::from_owned_ptr_or_err(
+                py,
+                ffi::PyObject_CallMethodObjArgs(
+                    self.obj.as_ptr(),
+                    name.as_ptr(),
+                    py_ctx.as_ptr(),
+                    msg_ptr,
+                    std::ptr::null_mut::<ffi::PyObject>(),
+                ),
+            )
+        };
+
+        if let Err(err) = result {
+            if !err.is_instance_of::<PyAttributeError>(py) || !self.is_missing(py, name)? {
+                return Err(err);
             }
-            res.map(|_| ())
-        } else {
-            let args = match self.reusable_tick_args.take() {
-                Some(tuple) if py_refcnt(py, &tuple) == 1 => tuple,
-                _ => PyTuple::new(py, [py_ctx.bind(py).as_any()])?.unbind(),
-            };
-            let res = method.call1(&args);
-            if res.is_ok() && py_refcnt(py, &args) == 1 {
-                self.reusable_tick_args = Some(args);
-            }
-            res.map(|_| ())
+
+            self.lacks_method[usize::from(msg.is_some())] = true;
         }
+
+        if let Some(py_msg) = py_msg.filter(|m| py_refcnt(py, m) == 1) {
+            py_msg.borrow_mut(py).payload = PyPayload::None;
+            self.reusable_msg = Some(py_msg);
+        }
+
+        Ok(())
     }
 
     /// Invokes a Python callback method (`on_message` or `on_tick`) if defined.
@@ -728,23 +732,28 @@ impl PyCustomAgent {
 
         let result: Result<(u64, u64, Option<AgentStreams>, Vec<PendingAction>), PyErr> =
             Python::attach(|py| {
-                let bound_obj = self.obj.bind(py);
-                let method_name = if msg.is_some() {
+                let name = if msg.is_some() {
                     pyo3::intern!(py, "on_message")
                 } else {
                     pyo3::intern!(py, "on_tick")
                 };
-                let Some(method) = bound_obj.getattr_opt(method_name)? else {
-                    return Ok((
-                        self.calls_this_tick,
-                        self.next_local_timer,
-                        stream_root,
-                        actions_buf,
-                    ));
-                };
+
+                if self.lacks_method[usize::from(msg.is_some())] {
+                    if self.is_missing(py, name)? {
+                        return Ok((
+                            self.calls_this_tick,
+                            self.next_local_timer,
+                            stream_root,
+                            actions_buf,
+                        ));
+                    }
+
+                    self.lacks_method[usize::from(msg.is_some())] = false;
+                }
+
                 let py_ctx =
                     self.acquire_ctx(py, id, tick, queue_len, seed, stream_root, actions_buf)?;
-                self.call_method_reusing_args(py, &method, &py_ctx, msg)?;
+                self.call_agent(py, name, &py_ctx, msg)?;
                 let (next_calls, next_timer, next_root, actions) = {
                     let mut borrowed = py_ctx.borrow_mut(py);
                     (
@@ -754,13 +763,12 @@ impl PyCustomAgent {
                         std::mem::take(&mut borrowed.actions),
                     )
                 };
-                if py_refcnt(py, &py_ctx) == self.expected_ctx_rc() {
+
+                if py_refcnt(py, &py_ctx) == 1 {
                     py_ctx.borrow_mut(py).rng = None;
                     self.reusable_ctx = Some(py_ctx);
-                } else {
-                    self.reusable_tick_args = None;
-                    self.reusable_msg_args = None;
                 }
+
                 Ok((next_calls, next_timer, next_root, actions))
             });
         match result {
@@ -927,8 +935,7 @@ fn build_agent_initializer(
                 error_slot: Arc::clone(error_slot),
                 reusable_ctx: None,
                 reusable_msg: None,
-                reusable_tick_args: None,
-                reusable_msg_args: None,
+                lacks_method: [false; 2],
                 actions_buf: Vec::new(),
             };
             let init = if *proactive {
