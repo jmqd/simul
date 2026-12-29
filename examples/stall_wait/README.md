@@ -48,7 +48,7 @@ examples/stall_wait/build-web.sh /tmp/stall-web
   only in its mean, matches six malls with 8.84 million uses: the men's median
   is 244 s in both, and 9-10% of men's stays pass ten minutes in both. A test
   checks this.
-- **Sex matters most, then venue.** Men hold a stall 2 to 3 times as long as
+- **Sex matters most, then venue.** Men hold a stall 2.2 to 3.3 times as long as
   women. Washrooms of the same kind also differ: six offices averaged from 79 s
   to 154 s for women.
 - **Region matters less than it first appears.** Western in-stall timings date
