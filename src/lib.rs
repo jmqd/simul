@@ -270,10 +270,9 @@ pub enum UnknownDestinationPolicy {
 /// after the previous tick's messages were delivered. An agent's
 /// [`AgentContext::send_halt_interrupt`] also stops the run after its tick.
 ///
-/// With `AtTime` or `Never`, and the asleep-cycle metric off, the engine skips
-/// ticks in which no agent could act and jumps to the next wake-up; results
-/// match running every tick. A `When` predicate is checked on every tick, so
-/// it disables skipping.
+/// With `AtTime` or `Never`, the engine skips ticks in which no agent could
+/// act and jumps to the next wake-up; results match running every tick. A
+/// `When` predicate is checked on every tick, so it disables skipping.
 pub enum Halt<M = ()> {
     /// Stop once the simulation time reaches this tick, without running it.
     AtTime(DiscreteTime),
@@ -772,64 +771,6 @@ impl Scheduler {
         if let Self::Sparse(active) = self {
             active.flush_asleep(end_time, agents);
         }
-    }
-}
-
-/// What a run does after a tick in which no agent ran a callback.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct QuietTicks {
-    /// Latest tick a run may jump to over quiet ticks (its halt or pause
-    /// time), or `None` when a `Halt::When` predicate or the asleep metric
-    /// observes every tick, so none may be skipped.
-    skip_up_to: Option<DiscreteTime>,
-    /// Whether the run ends once nothing can ever happen again. Only
-    /// `Halt::Never` runs do: `When` predicates may depend on time.
-    ends_when_idle: bool,
-}
-
-/// The step a run takes after a quiet tick.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AfterQuietTick {
-    /// Nothing can ever happen again, so the run ends.
-    Halt,
-    /// Jump to this tick: the next at which anything happens, or the bound.
-    JumpTo(DiscreteTime),
-    /// Run the next tick, since every tick is observed.
-    Step,
-}
-
-impl QuietTicks {
-    /// Decides for a run that halts by `halt` and pauses at `until`.
-    fn new<M>(halt: &Halt<M>, asleep_cycles_metric: bool, until: Option<DiscreteTime>) -> Self {
-        let pause_at = until.unwrap_or(DiscreteTime::MAX);
-        let skip_up_to = match (halt, asleep_cycles_metric) {
-            (Halt::When(_), _) | (_, true) => None,
-            (Halt::AtTime(time), false) => Some(pause_at.min(*time)),
-            (Halt::Never, false) => Some(pause_at),
-        };
-
-        Self {
-            skip_up_to,
-            ends_when_idle: matches!(halt, Halt::Never),
-        }
-    }
-
-    /// Whether the step after a quiet tick depends on when the next event is.
-    const fn needs_next_event(self) -> bool {
-        self.skip_up_to.is_some() || self.ends_when_idle
-    }
-
-    /// Decides the step after a quiet tick, given the next tick at which
-    /// anything happens.
-    fn after(self, next_event: Option<DiscreteTime>) -> AfterQuietTick {
-        // Tick `u64::MAX` can never run, so an event then is unreachable.
-        if self.ends_when_idle && next_event.is_none_or(|event| event == DiscreteTime::MAX) {
-            return AfterQuietTick::Halt;
-        }
-
-        self.skip_up_to.map_or(AfterQuietTick::Step, |bound| {
-            AfterQuietTick::JumpTo(next_event.map_or(bound, |event| event.min(bound)))
-        })
     }
 }
 
@@ -1699,8 +1640,6 @@ impl<M> Simulation<M> {
             self.enable_agent_asleep_cycles_metric,
             has_predicate,
         );
-        let quiet_ticks =
-            QuietTicks::new(&self.halt, self.enable_agent_asleep_cycles_metric, until);
 
         // The halt check comes first, so a run that both halts and reaches
         // `until` at one tick completes.
@@ -1749,12 +1688,10 @@ impl<M> Simulation<M> {
 
             // A tick without callbacks issued no commands, so state can change
             // again only when an agent becomes runnable or a delayed message
-            // arrives.
+            // arrives. A predicate observes every tick, so none may be skipped.
             if callbacks == 0
-                && quiet_ticks.needs_next_event()
-                && self
-                    .after_quiet_tick(&mut scheduler, quiet_ticks)
-                    .is_break()
+                && !has_predicate
+                && self.after_quiet_tick(&mut scheduler, stop_at).is_break()
             {
                 break RunOutcome::Halted;
             }
@@ -1788,20 +1725,32 @@ impl<M> Simulation<M> {
     }
 
     /// Takes the step after a tick without callbacks: jumps to the next tick
-    /// at which anything happens within the halt or pause time and delivers
-    /// what arrives then, or breaks once nothing can ever happen. Kept out of
-    /// line, since busy runs never take it.
+    /// at which anything happens, or to `stop_at` before it, and delivers what
+    /// arrives then. Breaks once a run without a halt time can never act again.
+    /// Kept out of line, since busy runs never take it.
     #[inline(never)]
     fn after_quiet_tick(
         &mut self,
         scheduler: &mut Scheduler,
-        quiet_ticks: QuietTicks,
+        stop_at: DiscreteTime,
     ) -> ControlFlow<()> {
+        let ends_when_idle = matches!(self.halt, Halt::Never);
+
         loop {
-            match quiet_ticks.after(self.next_event(scheduler)) {
-                AfterQuietTick::Halt => return ControlFlow::Break(()),
-                AfterQuietTick::JumpTo(target) => self.time = self.time.max(target),
-                AfterQuietTick::Step => return ControlFlow::Continue(()),
+            let next_event = self.next_event(scheduler);
+
+            // Tick `u64::MAX` can never run, so an event then is unreachable.
+            if ends_when_idle && next_event.is_none_or(|event| event == DiscreteTime::MAX) {
+                return ControlFlow::Break(());
+            }
+
+            let target = next_event.map_or(stop_at, |event| event.min(stop_at));
+            let skipped = target.saturating_sub(self.time);
+            self.time += skipped;
+
+            // A sparse schedule credits sleepers when they wake.
+            if self.enable_agent_asleep_cycles_metric && scheduler.sparse_mut().is_none() {
+                self.credit_asleep(skipped);
             }
 
             // An empty store reports `DiscreteTime::MAX`, which may be the
@@ -1814,6 +1763,17 @@ impl<M> Simulation<M> {
 
             // The arrival may wake no one and have been the last event.
             self.deliver_due(self.time, scheduler.sparse_mut());
+        }
+    }
+
+    /// Counts `skipped` quiet ticks for every sleeping agent; none is due
+    /// before the last of them.
+    #[inline(never)]
+    fn credit_asleep(&mut self, skipped: DiscreteTime) {
+        for agent in &mut self.agents {
+            if matches!(agent.state.mode, AgentMode::AsleepUntil { .. }) {
+                agent.metadata.asleep_cycle_count += skipped;
+            }
         }
     }
 

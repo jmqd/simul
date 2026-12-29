@@ -545,12 +545,13 @@ fn skipping_quiet_ticks_matches_running_every_tick() {
     let mut quiet_ticks = 0;
     for seed in 0..CASES {
         let queue_metric = seed % 2 == 0;
+        let asleep_metric = seed % 3 == 0;
         let case = |style| {
             build_case(
                 seed,
                 Size::Any,
                 queue_metric,
-                false,
+                asleep_metric,
                 true,
                 style,
                 History::Recorded,

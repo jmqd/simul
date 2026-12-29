@@ -167,8 +167,7 @@ Recording message history needs `M: Clone`; running does not.
 
 - The simulation keeps a discrete time (`u64`) that advances one tick at a
   time. It jumps over ticks in which no agent can act unless a `Halt::when`
-  predicate or the asleep-cycle metric must observe every tick; see
-  [Scheduling](#scheduling).
+  predicate must observe every tick; see [Scheduling](#scheduling).
 - You define what an agent does in `on_message` and `on_tick`. Each tick, an
   awake agent with queued messages handles the oldest one in `on_message`; an
   agent added with `AgentInitializer::proactive` then also gets `on_tick`.
@@ -285,15 +284,15 @@ the tick from which its queue depth changed, and the new depth.
 
 ## Scheduling
 
-With `Halt::AtTime` or `Halt::Never` and no asleep-cycle metric, the engine
-jumps over ticks in which no agent can act, to the next wake-up, delayed
-arrival, or the halt time; `Halt::when` predicates see every tick, so they keep
-every tick. Simulations with more than 16 agents use an ordered ready bitmap
-and a timing wheel of wake-ups while less than about a third of the agents are
-active, and scan every agent when more are. Smaller simulations, runs of one or
-two ticks, and runs that combine the asleep-cycle metric with a `Halt::when`
-predicate keep dense scans. Callback order, end-of-tick delivery, and halt
-checks match dense scans either way.
+With `Halt::AtTime` or `Halt::Never`, the engine jumps over ticks in which no
+agent can act, to the next wake-up, delayed arrival, or the halt time;
+`Halt::when` predicates see every tick, so they keep every tick. Simulations
+with more than 16 agents use an ordered ready bitmap and a timing wheel of
+wake-ups while less than about a third of the agents are active, and scan every
+agent when more are. Smaller simulations, runs of one or two ticks, and runs
+that combine the asleep-cycle metric with a `Halt::when` predicate keep dense
+scans. Callback order, end-of-tick delivery, and halt checks match dense scans
+either way.
 
 ## Typed experiments
 
