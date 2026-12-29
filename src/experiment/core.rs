@@ -813,6 +813,9 @@ pub struct AgentStreams([u8; 32]);
 
 impl AgentStreams {
     /// Returns the stream for the `call`th draw request of `tick`.
+    ///
+    /// The first `2^32` calls of a tick have distinct streams; later ones
+    /// repeat them.
     #[must_use]
     #[inline]
     pub const fn rng(&self, tick: u64, call: u64) -> TrialRng {
