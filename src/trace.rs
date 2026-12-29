@@ -13,6 +13,7 @@
 use crate::agent::{AgentId, TimerId};
 use crate::experiment::{ReplayKey, TrialContext};
 use crate::{DiscreteTime, Simulation, SimulationMode};
+use std::fmt::Write as _;
 use std::io;
 
 /// Buffer flush threshold for streaming JSONL and Perfetto exports.
@@ -538,7 +539,12 @@ impl<M> TraceRecorder<M> {
 
 /// Formats `M` using [`std::fmt::Debug`] for payload-enabled traces.
 pub(crate) fn debug_format_payload<M: std::fmt::Debug>(payload: &M) -> String {
-    format!("{payload:?}")
+    // `format!` would start empty and grow several times on the way to a
+    // typical payload's length.
+    let mut text = String::with_capacity(32);
+    let written = write!(text, "{payload:?}");
+    assert!(written.is_ok(), "a payload's Debug returned an error");
+    text
 }
 
 /// Extracts the queue depth from events that observe a queue size change.
