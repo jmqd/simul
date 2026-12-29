@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
+use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -162,6 +163,14 @@ impl PyPayload {
         match self {
             Self::None => Self::None,
             Self::Obj(obj) => Self::Obj(obj.clone_ref(py)),
+        }
+    }
+
+    /// Shows the payload to the garbage collector.
+    fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        match self {
+            Self::None => Ok(()),
+            Self::Obj(obj) => visit.call(obj),
         }
     }
 
@@ -1111,6 +1120,42 @@ impl PySimulation {
 
 #[pymethods]
 impl PySimulation {
+    /// Shows the garbage collector the agents and payloads held here, so that
+    /// an agent that refers back to its simulation does not leak.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for spec in &self.pending {
+            if let PendingAgentKind::Custom { obj, .. } = &spec.kind {
+                visit.call(obj)?;
+            }
+        }
+
+        let Some(sim) = &self.built else {
+            return Ok(());
+        };
+
+        for agent in sim.agents() {
+            if let Some(custom) = agent.downcast_ref::<PyCustomAgent>() {
+                visit.call(&custom.obj)?;
+            }
+
+            for message in &agent.state.queue {
+                message.payload.traverse(&visit)?;
+            }
+        }
+
+        for message in sim.in_flight() {
+            message.payload.traverse(&visit)?;
+        }
+
+        Ok(())
+    }
+
+    /// Drops the agents and payloads to break a reference cycle.
+    fn __clear__(&mut self) {
+        self.pending = Vec::new();
+        self.built = None;
+    }
+
     /// Creates a new simulation with optional `halt_time` (`None` = `Halt::Never`).
     #[new]
     #[pyo3(signature = (halt_time=None, seed=0, trace=false, strict_routing=false))]

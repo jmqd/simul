@@ -1,7 +1,9 @@
+import gc
 import json
 import signal
 import threading
 import unittest
+import weakref
 
 import simul
 
@@ -280,6 +282,17 @@ class TestSimulBindings(unittest.TestCase):
         resumed_at = sim.time
         self.assertEqual(sim.run_until(resumed_at + 1000).kind, "paused_at_time")
         self.assertEqual(sim.produced_counts()["producer"], -(-sim.time // 100))
+
+    def test_agent_that_refers_to_its_simulation_is_garbage_collected(self):
+        agent = SinkAgent()
+        sim = simul.Simulation(halt_time=5)
+        sim.add_agent("sink", agent)
+        agent.simulation = sim
+        sim.run()
+        alive = weakref.ref(agent)
+        del agent, sim
+        gc.collect()
+        self.assertIsNone(alive())
 
     def test_forensic_trace_raises_exceptions_from_the_replay(self):
         sim = simul.Simulation(halt_time=10)
