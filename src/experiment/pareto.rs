@@ -184,17 +184,8 @@ fn compare_key_slices(existing: &[u64], candidate: &[u64]) -> (bool, bool) {
     let mut existing_better = false;
     let mut candidate_better = false;
     for (&ek, &ck) in existing.iter().zip(candidate) {
-        if ek > ck {
-            existing_better = true;
-            if candidate_better {
-                return (false, false);
-            }
-        } else if ck > ek {
-            candidate_better = true;
-            if existing_better {
-                return (false, false);
-            }
-        }
+        existing_better |= ek > ck;
+        candidate_better |= ck > ek;
     }
     (
         existing_better && !candidate_better,
