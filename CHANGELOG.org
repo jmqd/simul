@@ -1,8 +1,95 @@
 #+title: Changelog
 
 * Unreleased
-Speed and a new example: every result, random draw, trace, and public signature
-is unchanged. Figures are cycles on an Apple M2 Max.
+Speed, fixes, and a new example. Random streams and Rust signatures are
+unchanged; results and traces change only where a fix below says so. Figures
+are cycles on an Apple M2 Max.
+
+** DONE Fix engine defects at the edges of a run
+- A proactive agent that leaves its message =InProgress= finds it back in
+  =ctx.state().queue= during =on_tick=, whatever its =MessageDrain=. The default
+  drain used to hide it.
+- A send to an unknown agent for the next tick counts, and triggers
+  =UnknownDestinationPolicy=, even if the same callback cancels it.
+- A =Halt::Never= run whose last event is a message to an agent that cannot act
+  ends at the same tick wherever it was paused, not one tick later when it ran
+  straight through.
+- =geometric_producer= and =geometric_consumer= with huge means sleep forever
+  instead of panicking.
+- After =sleep_for(0)=, the trace's =AgentSlept= names the next tick, when the
+  agent wakes.
+- After a panic, =asleep_cycle_count= keeps the ticks before it in simulations
+  of more than 16 agents too.
+
+** DONE Fix cross-entropy and Pareto results for extreme inputs
+Both cross-entropy optimizers keep the old mean of a circular dimension when
+elites balance around it; rounding used to move it. The mixed optimizer also
+reports means inside their bounds, never draws a category whose probability is
+zero, and caps deviations far wider than a dimension, which used to turn every
+sample into a bound.
+
+Pareto selection treats =-0.0= and =0.0= as equal objectives, and crowding
+distances and the 2D hypervolume stay exact when an objective's span exceeds
+=f64::MAX=.
+
+** DONE Fix counters and sleeps in Perfetto exports
+Each agent's =queue_depth= counter carries its own id, so =chrome://tracing=
+no longer merges them into one track. A sleep that outlasts the trace is an
+unfinished slice instead of one that ends after the last event, which Perfetto
+dropped when the agent slept forever.
+
+** DONE Fix errors, snapshots, and interrupts in the Python bindings
+- A simulation that cannot be built raises on every =run= call; the second call
+  used to run an empty simulation.
+- =clone_snapshot= copies undelivered payloads, and agents and payloads that
+  share an object share its copy.
+- Engine failures raise =RuntimeError= and impossible sizes =MemoryError=
+  instead of =PanicException=, which =except Exception= misses.
+- Ctrl-C and other signals are handled during a run, a forensic trace, and the
+  =repr= of a traced payload, and other Python threads keep running.
+- Agents, messages, and =ParetoArchive= payloads that refer back to what holds
+  them can be garbage-collected.
+- Calling an agent takes 21% fewer instructions, =ctx.send= 9% fewer, and
+  =ctx.agent_id= 20% fewer.
+
+** DONE Correct the models in five examples
+=software_team= counts every meeting tick, and =retry_storm= scores only
+finished requests. =etl_placement= no longer loses rows when catch-ups overlap,
+the apply worker restarts, or a table hands over in the middle of a commit; it
+finishes copying tables of fewer than 16 rows and counts every replayed row.
+=connection_pool= accepts arrival rates above 32 per tick and refuses service
+times it cannot model. =stall_wait= says that it has no estimate until a
+washroom matches.
+
+** DONE Skip quiet ticks in more runs
+Runs with =asleep_cycles_metric(true)= jump over ticks in which no agent can
+act, as others do: ten agents that wake every 1,000 ticks take 96% fewer cycles.
+Controllers that call =run_until= one tick at a time no longer rebuild the
+schedule on each call, which takes 70-80% fewer cycles with 20 to 10,000 mostly
+idle agents. Up to 85 agents also step faster by a few ticks at a time.
+
+** DONE Cancel long timeouts without searching
+Setting and cancelling a timeout too long for the timing wheel takes 36-54%
+fewer cycles, and a delay that long which runs out 32-45% fewer.
+
+** DONE Derive seeds and random bytes faster
+Deriving a trial's seed takes 23% fewer cycles and =TrialRng::fill_bytes= fills
+long buffers four times as fast. On aarch64, =SeededRandomSearch= and
+=sample_bounded= derive their proposals eight at a time: random search over
+4,096 candidates in batches of 64 takes 50% fewer cycles, and 512 points in 8
+dimensions 57% fewer. Parallel workers no longer slow each other down when their
+workspaces are small: 12 workers that update a counter take 55-65% fewer cycles
+per trial.
+
+** DONE Insert into Pareto archives and merge quantiles faster
+Inserting 10,000 random points takes 47% fewer cycles with five objectives, 34%
+fewer with four, and 10-13% fewer with three. A two-objective frontier of 10,000
+points takes 54% fewer. =QuantileSummary::merged= takes 11-16% fewer when the
+two sides overlap.
+
+** DONE Record and export traces faster
+JSONL and Perfetto exports retire 16-32% fewer instructions, and recording a
+message with its payload 42% fewer.
 
 ** DONE Add a toilet-stall waiting-time example
 =examples/stall_wait= predicts how long you will wait from the number of stalls

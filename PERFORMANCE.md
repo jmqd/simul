@@ -52,3 +52,33 @@
   threefold with 12 threads. Programs that run many short simulations should
   try another global allocator: on one thread, mimalloc took 40% of the cycles
   off a 2-tick simulation and 14% off a 20-tick one.
+- Branch-free loops retire more instructions and still win where a branch is a
+  coin toss: comparing every Pareto key took up to 47% fewer cycles, and
+  merging quantile summaries 11-16% fewer. Judge such changes by cycles. With
+  30 or more objectives the full comparison loses 6-30%; early exits every 8 or
+  16 keys fix that but cost 13-42% with 4 to 12 objectives.
+- `visit_agent_multi_drain` checks for an empty queue although its callers just
+  did. Without the check the first message is no longer peeled off the loop,
+  and drain-all broadcasts took 20-30% more cycles at equal instructions.
+- `on_tick` finds an unfinished message back in the queue. That costs agents
+  that sleep about 3 instructions per visit; moving the rare path fully out of
+  line almost doubled that, and sending all proactive agents with mail through
+  the multi-message path made drain-all broadcasts slower as above.
+- Building a schedule costs about as much as three dense ticks at 1,000 to
+  10,000 agents. Scanning for runs of up to 16 ticks instead of 2 made 16-tick
+  segments 2.2 to 4.5 times slower, and up to 512 visits instead of 256 made 64
+  agents over 8 ticks 38% slower.
+- `run_until_yield` builds a schedule on every call. Visiting every agent in
+  the first tick saves 65-76% when some agent yields every tick, but costs
+  12-21% when yields come every 2 to 5 ticks, so it was left out.
+- `blake3_round` and `blake3_compress_chunk0` must both be `inline(always)`.
+  With only the round inlined, constant prefixes no longer fold and
+  `sample_bounded` retired 4% more instructions.
+- Reading the `ChaCha` key by byte index can compile to 32 single-byte loads,
+  8-12% more instructions on short streams; copy each word whole.
+- Proposal seeds are derived eight at a time. The rest of a batch computes its
+  first cipher block at once too; left to the first draw, `ask(1)` took 13%
+  more cycles.
+- Sorting quantile samples by integer keys saved 12-15% above 10,000 samples
+  but cost 44% at 1,000. Computing streams ahead for agents that draw at uneven
+  intervals saved 1% of instructions at best and no cycles.
