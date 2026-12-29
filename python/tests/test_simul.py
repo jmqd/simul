@@ -80,6 +80,31 @@ class InvalidArgsAgent:
                 self.errors[name] = str(err)
 
 
+class SharedLogAgent:
+    """Appends to a list that the caller may share between agents."""
+
+    def __init__(self, name, log):
+        self.name = name
+        self.log = log
+
+    def on_tick(self, ctx):
+        self.log.append((ctx.time, self.name))
+
+
+class PayloadStampingAgent:
+    """Mutates every payload it receives and keeps it."""
+
+    def __init__(self):
+        self.received = []
+
+    def on_message(self, ctx, msg):
+        if msg.payload == "arm":
+            ctx.send_after(5, ctx.id, ["delayed"])
+        else:
+            msg.payload.append(ctx.time)
+            self.received.append(msg.payload)
+
+
 class TimerChurnAgent:
     """Schedules many short timers so stale handles get pruned, while one
     long timer must stay cancellable across prunes."""
@@ -234,6 +259,39 @@ class TestSimulBindings(unittest.TestCase):
         self.assertEqual(sim.run().kind, "halted")
         self.assertIs(sim.agent("locked"), agent)
         self.assertGreater(agent.ticks, ticks_before)
+
+    def test_clone_snapshot_copies_undelivered_payloads(self):
+        sim = simul.Simulation(halt_time=10)
+        sim.add_agent("stamper", PayloadStampingAgent(), drain_all=True)
+        sim.push_message("stamper", "arm")
+        sim.run_until(2)
+        sim.push_message("stamper", ["queued"])
+        branches = [sim.clone_snapshot(), sim.clone_snapshot(), sim]
+        for branch in branches:
+            branch.run()
+            self.assertEqual(
+                branch.agent("stamper").received, [["queued", 2], ["delayed", 5]]
+            )
+
+    def test_clone_snapshot_keeps_objects_shared_within_a_branch(self):
+        log = []
+        sim = simul.Simulation(halt_time=2)
+        for name in ("a", "b"):
+            sim.add_agent(name, SharedLogAgent(name, log), proactive=True)
+        branch = sim.clone_snapshot()
+        branch.run()
+        self.assertEqual(log, [])
+        self.assertIs(branch.agent("a").log, branch.agent("b").log)
+        self.assertEqual(
+            branch.agent("a").log, [(0, "a"), (0, "b"), (1, "a"), (1, "b")]
+        )
+
+    def test_clone_snapshot_raises_when_a_payload_cannot_be_deep_copied(self):
+        sim = simul.Simulation(halt_time=5)
+        sim.add_agent("sink", SinkAgent())
+        sim.push_message("sink", threading.Lock())
+        with self.assertRaises(TypeError):
+            sim.clone_snapshot()
 
     def test_invalid_context_arguments_raise_value_error(self):
         sim = simul.Simulation(halt_time=3)

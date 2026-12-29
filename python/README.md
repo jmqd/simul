@@ -54,3 +54,10 @@ branch_a.run()
 branch_b.run()
 assert branch_b.agent("actor").reward > branch_a.agent("actor").reward
 ```
+
+## Snapshots, Errors, and Threads
+
+- `clone_snapshot` deep-copies all agents and undelivered payloads together: a
+  branch shares no mutable object with the original, and objects that agents
+  share stay shared within the branch. It raises if `copy.deepcopy` cannot copy
+  one of them.

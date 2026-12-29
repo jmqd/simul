@@ -1,5 +1,6 @@
 //! Python (`PyO3`) bindings for `simul`.
 
+use std::cell::RefCell;
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +10,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyAny, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use rustc_hash::FxHashMap;
 
 use simul_core::agent::{
@@ -55,12 +56,74 @@ enum PyPayload {
 }
 
 impl Clone for PyPayload {
+    /// Shares the object, or deep-copies it while a snapshot is taken.
     fn clone(&self) -> Self {
         match self {
             Self::None => Self::None,
-            Self::Obj(obj) => Python::attach(|py| Self::Obj(obj.clone_ref(py))),
+            Self::Obj(obj) => Python::attach(|py| Self::Obj(clone_or_deep_copy(py, obj))),
         }
     }
+}
+
+/// State of a running `PySimulation::clone_snapshot`.
+struct SnapshotCopy {
+    /// `copy.deepcopy` memo shared by every agent and payload, so that objects
+    /// they share in the original stay shared in the copy.
+    memo: Py<PyDict>,
+    /// First `copy.deepcopy` failure, since `Clone` cannot return one.
+    error: Option<PyErr>,
+}
+
+thread_local! {
+    /// Tells the `Clone` impls that `Simulation::clone` calls to deep-copy
+    /// Python objects; `None` outside `PySimulation::clone_snapshot`.
+    static SNAPSHOT_COPY: RefCell<Option<SnapshotCopy>> = const { RefCell::new(None) };
+}
+
+/// Cached handle to Python's `copy.deepcopy` function.
+static PY_DEEPCOPY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+/// Deep-copies `obj` into the snapshot being taken, or returns another
+/// reference to it when there is none, when copying already failed, or when
+/// `obj` is an immutable scalar that `copy.deepcopy` would return as is.
+fn clone_or_deep_copy(py: Python<'_>, obj: &Py<PyAny>) -> Py<PyAny> {
+    let bound = obj.bind(py);
+
+    if bound.is_exact_instance_of::<PyInt>()
+        || bound.is_exact_instance_of::<PyString>()
+        || bound.is_exact_instance_of::<PyFloat>()
+        || bound.is_exact_instance_of::<PyBool>()
+        || bound.is_exact_instance_of::<PyBytes>()
+    {
+        return obj.clone_ref(py);
+    }
+
+    let memo = SNAPSHOT_COPY.with_borrow(|copy| {
+        copy.as_ref()
+            .filter(|copy| copy.error.is_none())
+            .map(|copy| copy.memo.clone_ref(py))
+    });
+
+    let Some(memo) = memo else {
+        return obj.clone_ref(py);
+    };
+
+    PY_DEEPCOPY
+        .get_or_try_init(py, || {
+            py.import(pyo3::intern!(py, "copy"))?
+                .getattr(pyo3::intern!(py, "deepcopy"))
+                .map(Bound::unbind)
+        })
+        .and_then(|deepcopy| deepcopy.call1(py, (bound, memo)))
+        .unwrap_or_else(|err| {
+            SNAPSHOT_COPY.with_borrow_mut(|copy| {
+                if let Some(copy) = copy {
+                    copy.error = Some(err);
+                }
+            });
+
+            obj.clone_ref(py)
+        })
 }
 
 impl fmt::Debug for PyPayload {
@@ -383,8 +446,7 @@ struct PyCustomAgent {
     /// `timer_map` length that triggers the next prune of arrived timers.
     timer_prune_at: usize,
     next_local_timer: u64,
-    /// Receives callback exceptions, and on a clone the `copy.deepcopy`
-    /// failure that left `obj` shared with the original.
+    /// Receives callback exceptions.
     error_slot: Arc<Mutex<Option<PyErr>>>,
     reusable_ctx: Option<Py<PyAgentContext>>,
     reusable_msg: Option<Py<PyMessage>>,
@@ -399,42 +461,27 @@ impl fmt::Debug for PyCustomAgent {
     }
 }
 
-/// Cached handle to Python's `copy.deepcopy` function.
-static PY_DEEPCOPY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-
 impl Clone for PyCustomAgent {
-    /// Deep-copies the Python object. `Clone` cannot fail, so a `deepcopy`
-    /// error is stored in the clone's fresh error slot, for
-    /// `PySimulation::clone_snapshot` to raise, and the object is shared.
+    /// Copies the agent for `PySimulation::clone_snapshot`, which then gives
+    /// the copy its own error and seed slots.
     fn clone(&self) -> Self {
-        let (cloned_obj, cloned_py_name, deepcopy_err) = Python::attach(|py| {
-            let deepcopy = PY_DEEPCOPY
-                .get_or_try_init(py, || {
-                    py.import(pyo3::intern!(py, "copy"))?
-                        .getattr(pyo3::intern!(py, "deepcopy"))
-                        .map(Bound::unbind)
-                })
-                .and_then(|f| f.bind(py).call1((self.obj.bind(py),)));
-            let (obj, err) = match deepcopy {
-                Ok(val) => (val.unbind(), None),
-                Err(err) => (self.obj.clone_ref(py), Some(err)),
-            };
+        let (cloned_obj, cloned_py_name) = Python::attach(|py| {
             let py_name = self.py_name.as_ref().map(|s| s.clone_ref(py));
-            (obj, py_name, err)
+            (clone_or_deep_copy(py, &self.obj), py_name)
         });
         Self {
             obj: cloned_obj,
             name: Arc::clone(&self.name),
             py_name: cloned_py_name,
             peer_ids: Arc::clone(&self.peer_ids),
-            seed_slot: Arc::new(AtomicU64::new(self.seed_slot.load(Ordering::Relaxed))),
+            seed_slot: Arc::clone(&self.seed_slot),
             cached_streams: self.cached_streams,
             last_rng_tick: self.last_rng_tick,
             calls_this_tick: self.calls_this_tick,
             timer_map: self.timer_map.clone(),
             timer_prune_at: self.timer_prune_at,
             next_local_timer: self.next_local_timer,
-            error_slot: Arc::new(Mutex::new(deepcopy_err)),
+            error_slot: Arc::clone(&self.error_slot),
             reusable_ctx: None,
             reusable_msg: None,
             reusable_tick_args: None,
@@ -1103,14 +1150,28 @@ impl PySimulation {
         Ok(outcome.into())
     }
 
-    /// Deep-clones the simulation snapshot for independent counterfactual branching.
+    /// Deep-clones the simulation snapshot for independent counterfactual
+    /// branching. Custom agents and undelivered payloads are deep-copied
+    /// together, so objects they share stay shared within the branch.
     ///
     /// # Errors
     ///
-    /// Returns the `copy.deepcopy` error of any custom agent object that
-    /// cannot be deep-copied, rather than a branch sharing it with this one.
-    fn clone_snapshot(&mut self) -> PyResult<Self> {
-        let mut cloned = self.ensure_built()?.clone();
+    /// Returns the `copy.deepcopy` error of any custom agent object or payload
+    /// that cannot be deep-copied, rather than a branch sharing it with this
+    /// one.
+    fn clone_snapshot(&mut self, py: Python<'_>) -> PyResult<Self> {
+        let sim = self.ensure_built()?;
+        // A `__deepcopy__` method may snapshot another simulation meanwhile.
+        let outer = SNAPSHOT_COPY.replace(Some(SnapshotCopy {
+            memo: PyDict::new(py).unbind(),
+            error: None,
+        }));
+        let mut cloned = sim.clone();
+
+        if let Some(err) = SNAPSHOT_COPY.replace(outer).and_then(|copy| copy.error) {
+            return Err(err);
+        }
+
         // Attach fresh error and seed slots so branches evolve independently.
         let fresh_error_slot = Arc::new(Mutex::new(None));
         let fresh_seed_slot = Arc::new(AtomicU64::new(self.seed));
@@ -1119,15 +1180,8 @@ impl PySimulation {
                 .ok()
                 .and_then(|idx| cloned.agent_mut(AgentId::new(idx)))
                 .and_then(|a| a.downcast_mut::<PyCustomAgent>());
+
             if let Some(custom) = custom {
-                let deepcopy_err = custom
-                    .error_slot
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take());
-                if let Some(err) = deepcopy_err {
-                    return Err(err);
-                }
                 custom.error_slot = Arc::clone(&fresh_error_slot);
                 custom.seed_slot = Arc::clone(&fresh_seed_slot);
             }
@@ -1267,8 +1321,13 @@ impl PySimulation {
     /// Returns the exception a custom agent raised during the replay, rather
     /// than the trace of a replay cut short by it.
     #[pyo3(signature = (start, end=None))]
-    fn forensic_trace_perfetto(&mut self, start: u64, end: Option<u64>) -> PyResult<String> {
-        let mut cloned = self.clone_snapshot()?;
+    fn forensic_trace_perfetto(
+        &mut self,
+        py: Python<'_>,
+        start: u64,
+        end: Option<u64>,
+    ) -> PyResult<String> {
+        let mut cloned = self.clone_snapshot(py)?;
 
         let Some(sim) = cloned.built.take() else {
             return Err(PyRuntimeError::new_err("simulation not initialized"));
