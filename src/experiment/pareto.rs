@@ -152,11 +152,12 @@ impl<C: PartialEq> PartialEq for ParetoArchive<C> {
     }
 }
 
-/// Maps any `f64` to an unsigned integer preserving exact [`f64::total_cmp`]
-/// ordering (including `-0.0 < +0.0` and NaN payloads).
+/// Maps any `f64` to an unsigned integer ordered like the IEEE comparison:
+/// `-0.0` and `+0.0` share one key. NaNs, which only [`dominates`] accepts,
+/// order as in [`f64::total_cmp`].
 #[inline]
 const fn f64_to_sortable_u64(value: f64) -> u64 {
-    let bits = value.to_bits();
+    let bits = if value == 0.0 { 0 } else { value.to_bits() };
     let sign_mask = if (bits >> 63) != 0 {
         u64::MAX
     } else {
@@ -166,7 +167,7 @@ const fn f64_to_sortable_u64(value: f64) -> u64 {
 }
 
 /// Maps `value` to a sortable key where larger keys are strictly better under
-/// `direction`, matching [`f64::total_cmp`] bit-for-bit.
+/// `direction`, ordered as [`f64_to_sortable_u64`].
 #[inline]
 const fn directed_sortable_u64(value: f64, direction: ObjectiveDirection) -> u64 {
     let key = f64_to_sortable_u64(value);
@@ -617,7 +618,7 @@ fn improvement_margin(value: f64, reference: f64, direction: ObjectiveDirection)
 
 /// Returns `true` iff `left` strictly Pareto-dominates `right` under
 /// `directions`: at least as good on every objective and strictly better on at
-/// least one.
+/// least one. `-0.0` and `0.0` are equally good.
 ///
 /// # Panics
 ///
@@ -754,10 +755,26 @@ mod tests {
     }
 
     #[test]
-    fn pareto_handles_signed_zero_ties_high_dim_and_hypervolume_rounding() {
-        // Signed-zero total_cmp semantics: +0.0 > -0.0 under Maximize, -0.0 > +0.0 under Minimize.
-        assert!(dominates(&[0.0], &[-0.0], &[ObjectiveDirection::Maximize]));
-        assert!(dominates(&[-0.0], &[0.0], &[ObjectiveDirection::Minimize]));
+    fn numerically_equal_objectives_tie_whatever_the_sign_of_zero() {
+        let negated_loss = -0.0;
+
+        for direction in [ObjectiveDirection::Maximize, ObjectiveDirection::Minimize] {
+            assert!(!dominates(&[0.0], &[negated_loss], &[direction]));
+            assert!(!dominates(&[negated_loss], &[0.0], &[direction]));
+
+            for dim in 1..=3 {
+                for (first, second) in [(0.0, negated_loss), (negated_loss, 0.0)] {
+                    let mut archive = ParetoArchive::new(vec![direction; dim]).expect("archive");
+                    assert!(insert(&mut archive, 0, (), vec![first; dim]));
+                    assert!(insert(&mut archive, 1, (), vec![second; dim]));
+                    assert_eq!(2, archive.len(), "{direction:?} {dim}D: {first} {second}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pareto_handles_ties_high_dim_and_hypervolume_rounding() {
         assert!(dominates(
             &[f64::NAN],
             &[f64::INFINITY],
