@@ -131,6 +131,19 @@ impl StallTime {
             .mul_add(mean(self.short), (1.0 - self.short_share) * mean(self.long))
     }
 
+    /// Probability density of a stay of `secs` seconds, per second.
+    pub(crate) fn density(&self, secs: f64) -> f64 {
+        let lognormal = |(mu, sigma): (f64, f64)| {
+            let z = (secs.ln() - mu) / sigma;
+            (-0.5 * z * z).exp() / (secs * sigma * std::f64::consts::TAU.sqrt())
+        };
+
+        self.short_share.mul_add(
+            lognormal(self.short),
+            (1.0 - self.short_share) * lognormal(self.long),
+        )
+    }
+
     /// The same shape with every stay `factor` times as long.
     pub(crate) fn scaled(self, factor: f64) -> Self {
         let shift = factor.ln();
@@ -253,8 +266,9 @@ const fn region_factor(sex: Sex, region: Region) -> Result<f64, NoData> {
         (Region::Japan, Sex::Women | Sex::Men) => Ok(1.0),
         // Canadian mall 92 s [7] against 90 s.
         (Region::NorthAmerica, Sex::Women) => Ok(1.02),
-        // Canadian mall 221 s against 240 s [7]; US study 289 s against 300 s
-        // [10].
+        // Canadian mall 221 s against 240 s [7]; US-authored airport study 289 s
+        // [10] against 300 s for offices. Japan has no airport figure from that
+        // era; against its malls' 240 s the factor would be 1.05.
         (Region::NorthAmerica, Sex::Men) => Ok(0.94),
         // Offices: 80 s against 90 s, and 267 s against 300 s [10].
         (Region::Uk, Sex::Women | Sex::Men) => Ok(0.89),

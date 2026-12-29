@@ -23,7 +23,12 @@ What the line tells you       before (80% range)    after (80% range)
   arrivals per minute         1.2 (0.6-2.2)         1.5 (1.1-2.1)
 ```
 
-`--sweep` compares line lengths, and `--help` lists every option.
+`--sweep` compares line lengths, and `--help` lists every option. `plot.sh`
+draws charts of men and women in Japan and the USA with gnuplot:
+
+```sh
+examples/stall_wait/plot.sh /tmp/stall-plots
+```
 
 ## What the data says
 
@@ -115,6 +120,10 @@ your line, and weights correct for it, which keeps long lines affordable.
 - **Regions outside Japan are extrapolated.** Each rests on one or two studies
   from 1971 to 2011, and assumes stall times have grown since as they did in
   Japan. The model widens its uncertainty for them.
+- **The North American figure for men could go either way.** Its US study timed
+  men at an airport, but Japan has no airport figure from that era. Compared with
+  Japanese offices it gives 0.94, and with malls 1.05. The figure for women rests
+  on the Canadian mall alone.
 - **Malls, rest areas, and theatres borrow the airport's shape,** and venues
   with too few sites borrow the malls' spread between washrooms.
 - **The theatre is derived** from a Canadian theatre and mall timed by one
@@ -141,7 +150,7 @@ government survey (117 s and 157 s) [13].
 7. Henning (1977). [Public washrooms in a suburban shopping plaza](https://doi.org/10.4224/20359222). NRC Canada.
 8. Henning (1975). [Washroom facilities in a theatre complex](https://doi.org/10.4224/20375576). NRC Canada.
 9. Kose (2024). [Sanitary fixtures installed in Japan](https://www.irbnet.de/daten/iconda/CIB_DC40669.pdf). CIB W062. Table 1 has the 1983-era Japanese figures.
-10. Rawls (1988). [Restroom usage in selected public buildings](https://vtechworks.lib.vt.edu/items/0ab3b38f-6b97-48f9-b772-3926f8950f9e). Virginia Tech. Its review gives the stall times of Davidson and Courtney (1976, UK offices) and McCall et al. (1971).
+10. Rawls (1988). [Restroom usage in selected public buildings](https://vtechworks.lib.vt.edu/items/0ab3b38f-6b97-48f9-b772-3926f8950f9e). Virginia Tech. Its review gives the stall times of Davidson and Courtney (1976, UK offices) and McCall, Gleye, and Singer (1971, men at a major airport, Illinois Institute of Technology).
 11. Liao et al. (2011). [Toilet equipment in MRT stations](https://www.irbnet.de/daten/iconda/CIB_DC24001.pdf). CIB W062. 1,904 women in Taipei.
 12. Gwynne et al. (2019). [Bathroom dwell time at an airport](https://doi.org/10.1016/j.jobe.2019.100751). Journal of Building Engineering.
 13. Hong Kong Legislative Council (2015). [Paper CB(1)185/15-16](https://www.legco.gov.hk/yr15-16/english/hc/papers/hc20151120cb1-185-e.pdf), paragraph 18.

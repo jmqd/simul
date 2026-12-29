@@ -19,7 +19,7 @@ mod usage;
 use std::error::Error;
 use std::process::ExitCode;
 
-use config::{Request, View};
+use config::{Request, Table, View};
 use model::{LOAD_PRIOR, Match, Scene, estimate};
 
 /// Standard normal quantile that bounds the central 80%.
@@ -51,12 +51,50 @@ fn main() -> ExitCode {
 
 /// Prints the requested view.
 fn run(request: &Request) -> Result<(), Box<dyn Error>> {
-    println!("Stalls: {}", request.title);
-
     match request.view {
-        View::OneLine => report(&request.scene, request.seed),
-        View::Sweep => sweep(request.scene, request.seed),
+        View::OneLine => {
+            println!("Stalls: {}", request.title);
+            report(&request.scene, request.seed)
+        }
+        View::Sweep => {
+            println!("Stalls: {}", request.title);
+            sweep(request.scene, request.seed)
+        }
+        View::Tsv(table) => tsv(table, request.scene, request.seed),
     }
+}
+
+/// Prints one table as tab-separated values.
+fn tsv(table: Table, scene: Scene, seed: u64) -> Result<(), Box<dyn Error>> {
+    let time = scene.profile.time;
+
+    match table {
+        Table::Stays => {
+            println!("secs\tpercent_per_15_secs");
+
+            for secs in (5..=900).step_by(5).map(f64::from) {
+                println!("{secs}\t{:.4}", 100.0 * 15.0 * time.density(secs));
+            }
+        }
+        Table::Mean => {
+            let mean = time.mean_secs();
+            let spread = (Z_80 * scene.profile.site_sd).exp();
+            println!("mean\tlow\thigh");
+            println!("{mean:.1}\t{:.1}\t{:.1}", mean / spread, mean * spread);
+        }
+        Table::Wait => {
+            println!("ahead\tlow\ttypical\thigh");
+
+            for ahead in SWEEP {
+                let estimate = estimate(&Scene { ahead, ..scene }, seed, MATCHES)?;
+                let [low, typical, high] =
+                    [0.1, 0.5, 0.9].map(|p| estimate.quantile(p, |m| m.wait_secs));
+                println!("{ahead}\t{low}\t{typical}\t{high}");
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Seconds as minutes and seconds.

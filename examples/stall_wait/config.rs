@@ -37,6 +37,9 @@ ASSUMPTIONS:
 
 OUTPUT:
   --sweep              Compare line lengths from 0 to 20 instead of one line
+  --tsv <T>            Print one table for plotting: stays (percent of stays per
+                       15 seconds), mean (mean stall time and its 80% range
+                       between washrooms), or wait (your wait by line length)
   --seed <N>           Random seed (default: 1)
   -h, --help           Show this help";
 
@@ -59,6 +62,19 @@ pub(crate) enum View {
     OneLine,
     /// A table over line lengths.
     Sweep,
+    /// Tab-separated values for plotting.
+    Tsv(Table),
+}
+
+/// A table printed as tab-separated values, with times in seconds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Table {
+    /// How stall times are distributed.
+    Stays,
+    /// Mean stall time and its range between washrooms.
+    Mean,
+    /// Your wait by line length.
+    Wait,
 }
 
 /// A valid request.
@@ -131,6 +147,14 @@ impl Choice for Day {
 
 impl Choice for Fixture {
     const NAMES: &'static [(&'static str, Self)] = &[("seat", Self::Seat), ("squat", Self::Squat)];
+}
+
+impl Choice for Table {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("stays", Self::Stays),
+        ("mean", Self::Mean),
+        ("wait", Self::Wait),
+    ];
 }
 
 /// Returns the value after `flag`.
@@ -210,6 +234,7 @@ pub(crate) fn parse(
             "--turnover-secs" => turnover_secs = number(&flag, args, 0.0..=300.0)?,
             "--site-spread" => site_spread = Some(number(&flag, args, 0.0..=1.0)?),
             "--sweep" => view = View::Sweep,
+            "--tsv" => view = View::Tsv(choice(&flag, args)?),
             "--seed" => seed = number(&flag, args, 0..=u64::MAX)?,
             _ => {
                 return Err(CliError(format!("unknown option {flag}; see --help")).into());
