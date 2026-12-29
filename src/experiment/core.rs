@@ -1800,6 +1800,13 @@ impl<T> Drop for RecordRange<'_, T> {
     }
 }
 
+/// A worker's workspace on cache lines of its own. Side by side, small
+/// workspaces share lines, and each worker's writes stall its neighbors.
+/// Apple cores have 128-byte lines, and `x86_64` prefetches 64-byte pairs.
+#[cfg(feature = "parallel")]
+#[repr(align(128))]
+struct IsolatedWorkspace<W>(W);
+
 /// Runs a bounded batch in a dedicated Rayon pool with worker-local state.
 ///
 /// Conforming evaluators must depend only on the candidate, context, immutable
@@ -1910,7 +1917,7 @@ where
         let workspace = catch_callback(&mut init_worker)
             .map_err(|()| ParallelRunError::WorkerFactoryPanic { worker })?
             .map_err(|source| ParallelRunError::WorkerInitialization { worker, source })?;
-        workspaces.push(workspace);
+        workspaces.push(IsolatedWorkspace(workspace));
     }
 
     let queue = std::sync::Mutex::new(chunks.into_iter());
@@ -1919,7 +1926,7 @@ where
         workspaces
             .par_iter_mut()
             .zip(finished.par_iter_mut())
-            .for_each(|(workspace, done)| {
+            .for_each(|(IsolatedWorkspace(workspace), done)| {
                 evaluate_claimed_chunks(&queue, &stop, workspace, done, master_seed, &evaluate);
             });
     });
