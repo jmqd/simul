@@ -35,7 +35,7 @@ Use cases:
 
 ``` toml
 [dependencies]
-simul = "0.7.0"
+simul = "0.7.1"
 ```
 
 ``` rust

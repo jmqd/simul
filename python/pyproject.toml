@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "simul"
-version = "0.7.0"
+version = "0.7.1"
 description = "Deterministic discrete-event simulation, counterfactual branching, and statistical experiments."
 readme = "README.md"
 license = { text = "MIT" }

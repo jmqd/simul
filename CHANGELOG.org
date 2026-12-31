@@ -1,6 +1,6 @@
 #+title: Changelog
 
-* Unreleased
+* 0.7.1 (2027-01-01)
 Speed, fixes, and a new example. Random streams and Rust signatures are
 unchanged; results and traces change only where a fix below says so. Figures
 are cycles on an Apple M2 Max.
